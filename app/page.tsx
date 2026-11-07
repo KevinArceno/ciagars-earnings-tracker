@@ -1,0 +1,406 @@
+'use client';
+
+import { useEffect, useMemo, useState } from 'react';
+import type { User } from '@supabase/supabase-js';
+import { supabase } from '@/lib/supabase';
+
+type Kind = 'opening' | 'work' | 'advance';
+type AppUser = { id: string; email: string; display_name: string | null; role: 'worker' | 'viewer' };
+type OwnerRequest = { status: 'pending' | 'approved' | 'rejected' };
+
+type Entry = {
+  id: number;
+  user_id: string;
+  kind: Kind;
+  description: string;
+  category: string | null;
+  quantity: number | null;
+  rate_cents: number | null;
+  amount_cents: number;
+  entry_date: string | null;
+  period_label: string | null;
+  source_code: string | null;
+  created_at: string;
+};
+const peso = (centavos: number) => new Intl.NumberFormat('en-PH', { style: 'currency', currency: 'PHP' }).format(centavos / 100);
+const localDate = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`; };
+
+export default function Home() {
+  const [user, setUser] = useState<User | null>(null);
+  const [ready, setReady] = useState(false);
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [authMode, setAuthMode] = useState<'login' | 'register' | 'reset'>('login');
+  const [loginRole, setLoginRole] = useState<'worker' | 'viewer'>('worker');
+  const [showPasswordPanel, setShowPasswordPanel] = useState(false);
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  const [authNotice, setAuthNotice] = useState('');
+  const [notice, setNotice] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [entries, setEntries] = useState<Entry[]>([]);
+  const [profile, setProfile] = useState<AppUser | null>(null);
+  const [workers, setWorkers] = useState<AppUser[]>([]);
+  const [workerFilter, setWorkerFilter] = useState('all');
+  const [profileError, setProfileError] = useState('');
+  const [ownerRequestStatus, setOwnerRequestStatus] = useState<string | null>(null);
+  const isViewer = profile?.role === 'viewer';
+  const [kind, setKind] = useState<Kind>('work');
+  const [description, setDescription] = useState('');
+  const [category, setCategory] = useState('Printing');
+  const [quantity, setQuantity] = useState('1');
+  const [rate, setRate] = useState('10');
+  const [amount, setAmount] = useState('');
+  const [source, setSource] = useState('');
+  const [entryDate, setEntryDate] = useState(localDate);
+  const [filter, setFilter] = useState('all');
+  const [search, setSearch] = useState('');
+  const [month, setMonth] = useState('');
+  const [editingId, setEditingId] = useState<number | null>(null);
+
+  async function refresh() {
+    if (!supabase || !user || !profile) return;
+    const query = supabase.from('ledger_entries').select('*').order('id', { ascending: true });
+    const { data, error } = await (profile.role === 'viewer' ? query : query.eq('user_id', user.id));
+    if (error) setNotice(error.message);
+    else setEntries((data ?? []) as Entry[]);
+  }
+  useEffect(() => {
+    if (!supabase) { setReady(true); return; }
+    const client = supabase;
+    void client.auth.getUser().then(({ data }) => { setUser(data.user); setReady(true); });
+    const { data: listener } = client.auth.onAuthStateChange((event, session) => {
+      setUser(session?.user ?? null);
+      if (event === 'PASSWORD_RECOVERY') {
+        setShowPasswordPanel(true);
+        setAuthNotice('Recovery link verified. Set your new password below.');
+      }
+    });
+    return () => listener.subscription.unsubscribe();
+  }, []);
+  useEffect(() => {
+    let cancelled = false;
+    setProfile(null); setWorkers([]); setEntries([]); setWorkerFilter('all'); setProfileError(''); setOwnerRequestStatus(null);
+    if (!supabase || !user) return;
+    const client = supabase;
+    async function loadProfile() {
+      const { data, error } = await client.from('app_users').select('id,email,display_name,role').eq('id', user!.id).single();
+      if (cancelled) return;
+      if (error || !data) { setProfileError(error?.message ?? 'Your role is not configured. Run the Lesson 5 SQL migration.'); return; }
+      const me = data as AppUser;
+      setProfile(me);
+      if (me.role === 'worker') {
+        const req = await client.from('owner_access_requests').select('status').eq('user_id', user!.id).maybeSingle();
+        if (!cancelled && !req.error) setOwnerRequestStatus((req.data as OwnerRequest | null)?.status ?? null);
+      }
+      if (me.role === 'viewer') {
+        const directory = await client.from('app_users').select('id,email,display_name,role').eq('role', 'worker').order('email');
+        if (cancelled) return;
+        if (directory.error) setProfileError(directory.error.message);
+        else setWorkers((directory.data ?? []) as AppUser[]);
+      }
+    }
+    void loadProfile();
+    return () => { cancelled = true; };
+  }, [user?.id]);
+  useEffect(() => { if (user && profile) void refresh(); }, [user?.id, profile?.role]);
+
+  const scopedEntries = useMemo(() => isViewer && workerFilter !== 'all'
+    ? entries.filter(e => e.user_id === workerFilter) : entries,
+    [entries, isViewer, workerFilter]);
+  const workerName = (id: string) => {
+    if (id === user?.id) return profile?.display_name || profile?.email || 'My account';
+    const found = workers.find(w => w.id === id);
+    return found?.display_name || found?.email || 'Worker account';
+  };
+  const totals = useMemo(() => scopedEntries.reduce((a, e) => {
+    a[e.kind] += e.amount_cents;
+    return a;
+  }, { opening: 0, work: 0, advance: 0 }), [scopedEntries]);
+  // The monthly selector has two types of buckets:
+  // dated:YYYY-MM for records with a real date, and legacy:Month for imported
+  // records where the year was never supplied. Never guess historical dates.
+  const monthChoices = useMemo(() => {
+    const choices = new Map<string, string>();
+    for (const e of scopedEntries) {
+      if (e.entry_date) {
+        const yyyyMm = e.entry_date.slice(0, 7);
+        const date = new Date(`${yyyyMm}-01T12:00:00`);
+        if (!Number.isNaN(date.getTime())) {
+          choices.set(`dated:${yyyyMm}`, date.toLocaleDateString('en-PH', { month: 'long', year: 'numeric' }));
+        }
+      } else if (e.period_label) {
+        const label = e.period_label;
+        choices.set(`legacy:${label}`, `Historical: ${label}`);
+      }
+    }
+    return Array.from(choices, ([value, label]) => ({ value, label }))
+      .sort((a, b) => b.value.localeCompare(a.value));
+  }, [scopedEntries]);
+  const inSelectedMonth = (e: Entry) => {
+    if (!month) return true;
+    if (month.startsWith('dated:')) return e.entry_date?.startsWith(month.slice(6)) ?? false;
+    if (month.startsWith('legacy:')) return !e.entry_date && e.period_label === month.slice(7);
+    return false;
+  };
+  const monthlyTotals = scopedEntries.reduce((a, e) => {
+    if (inSelectedMonth(e)) {
+      if (e.kind === 'work') a.work += e.amount_cents;
+      if (e.kind === 'advance') a.advance += e.amount_cents;
+    }
+    return a;
+  }, { work: 0, advance: 0 });
+  const selectedMonthLabel = monthChoices.find(option => option.value === month)?.label ?? 'All periods';
+  const balance = totals.opening + totals.work - totals.advance;
+  const balancesByWorker = new Map<string, number>();
+  for (const item of scopedEntries) balancesByWorker.set(item.user_id, (balancesByWorker.get(item.user_id) ?? 0) + (item.kind === 'advance' ? -1 : 1) * item.amount_cents);
+  const totalOwed = [...balancesByWorker.values()].reduce((sum, v) => sum + Math.max(v, 0), 0);
+  const totalAdvanceExcess = [...balancesByWorker.values()].reduce((sum, v) => sum + Math.max(-v, 0), 0);
+  const workValue = Math.round(Number(quantity) * Number(rate) * 100);
+  const visible = scopedEntries.filter(e =>
+    (filter === 'all' || e.kind === filter) &&
+    (!search || `${e.description} ${e.category ?? ''} ${e.source_code ?? ''} ${e.period_label ?? ''}`.toLowerCase().includes(search.toLowerCase())) &&
+    inSelectedMonth(e)
+  ).slice().reverse();
+  const runningBalance = new Map<number, number>();
+  const runningByUser = new Map<string, number>();
+  for (const item of entries) {
+    const next = (runningByUser.get(item.user_id) ?? 0) + (item.kind === 'advance' ? -1 : 1) * item.amount_cents;
+    runningByUser.set(item.user_id, next);
+    runningBalance.set(item.id, next);
+  }
+  // The imported historical rows have no exact dates; their ledger order stays by ID.
+  // Historical periods remain distinct from actual dated months in filters.
+  const isValidAmount = (x: number) => Number.isSafeInteger(x) && x > 0;
+
+  async function handleAuth(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!supabase || busy) return;
+    setBusy(true);
+    setNotice('');
+    const cleanEmail = email.trim().toLowerCase();
+    try {
+      if (authMode === 'login') {
+        const { data: login, error } = await supabase.auth.signInWithPassword({ email: cleanEmail, password });
+        if (error) { setNotice(error.message); return; }
+        const signedInId = login.user?.id;
+        if (!signedInId) { setNotice('Could not verify the signed-in account.'); await supabase.auth.signOut(); return; }
+        const { data: account, error: profileLookupError } = await supabase
+          .from('app_users').select('role').eq('id', signedInId).single();
+        if (profileLookupError || !account) {
+          await supabase.auth.signOut();
+          setNotice('Your account role could not be verified. Ask the administrator to check app_users.');
+          return;
+        }
+        if (account.role !== loginRole) {
+          let message = 'This account is assigned Owner/Viewer. Please choose Owner Login.';
+          if (loginRole === 'viewer') {
+            const { data: request } = await supabase.from('owner_access_requests').select('status').eq('user_id', signedInId).maybeSingle();
+            message = request?.status === 'pending'
+              ? 'Your Owner account request is pending administrator approval. You cannot access the Owner dashboard yet.'
+              : request?.status === 'rejected'
+              ? 'Your Owner request was not approved. Contact the administrator.'
+              : 'This account has not been approved as Owner/Viewer. Contact the administrator.';
+          }
+          await supabase.auth.signOut();
+          setNotice(message);
+          return;
+        }
+        setNotice('Signed in successfully.');
+      } else if (authMode === 'register') {
+        if (password.length < 12) { setNotice('Use a password with at least 12 characters.'); return; }
+        if (password !== confirmPassword) { setNotice('Passwords do not match.'); return; }
+        const registeringOwner = loginRole === 'viewer';
+        const { data, error } = await supabase.auth.signUp({
+          email: cleanEmail, password,
+          options: { emailRedirectTo: window.location.origin, data: { requested_role: registeringOwner ? 'viewer' : 'worker' } }
+        });
+        if (error) { setNotice(error.message); return; }
+        if (registeringOwner) {
+          // An owner registration is an approval request only. Never give access here.
+          if (data.session) await supabase.auth.signOut();
+          setNotice('Owner access requested. Confirm your email if prompted. An administrator must approve this account before Owner Login will work.');
+        } else if (!data.session) {
+          setNotice('Worker signup submitted. Confirm your email if prompted, then sign in with your password.');
+        } else setNotice('Worker account created. You are signed in.');
+      } else {
+        const { error } = await supabase.auth.resetPasswordForEmail(cleanEmail, {
+          redirectTo: window.location.origin
+        });
+        setNotice(error ? error.message : 'If this email belongs to an account, a recovery link will be sent. Email limits still apply to recovery messages.');
+      }
+    } finally { setBusy(false); }
+  }
+
+  async function saveNewPassword(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!supabase || busy) return;
+    if (newPassword.length < 12) { setAuthNotice('Choose at least 12 characters for your password.'); return; }
+    if (newPassword !== confirmNewPassword) { setAuthNotice('Passwords do not match.'); return; }
+    setBusy(true); setAuthNotice('');
+    const { error } = await supabase.auth.updateUser({ password: newPassword });
+    setBusy(false);
+    if (error) setAuthNotice(error.message);
+    else {
+      setNewPassword(''); setConfirmNewPassword(''); setShowPasswordPanel(false);
+      setAuthNotice('Password saved. Future sign-ins can use your email and password.');
+    }
+  }
+
+  async function requestOwnerAccess() {
+    if (!supabase || !user || profile?.role !== 'worker' || busy) return;
+    setBusy(true);
+    const { error } = await supabase.from('owner_access_requests').insert({ user_id: user.id });
+    setBusy(false);
+    if (error) setNotice(error.message);
+    else { setOwnerRequestStatus('pending'); setNotice('Owner access requested. An administrator must approve it. Your current Worker permissions remain unchanged.'); }
+  }
+
+  function changeAuthMode(next: 'login' | 'register' | 'reset') {
+    setAuthMode(next); setNotice(''); setPassword(''); setConfirmPassword('');
+  }
+  function startEditing(entry: Entry) {
+    setEditingId(entry.id);
+    setKind(entry.kind);
+    setDescription(entry.description);
+    setCategory(entry.category ?? 'Printing');
+    setQuantity(String(entry.quantity ?? 1));
+    setRate(String((entry.rate_cents ?? 1000) / 100));
+    setAmount(String(entry.amount_cents / 100));
+    setSource(entry.source_code ?? '');
+    setEntryDate(entry.entry_date ?? ''); // Do not manufacture dates for legacy rows.
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    setNotice(`Editing transaction #${entry.id}. Its history will be preserved.`);
+  }
+  function resetForm() {
+    setEditingId(null);
+    setKind('work'); setDescription(''); setCategory('Printing');
+    setQuantity('1'); setRate('10'); setAmount(''); setSource('');
+    setEntryDate(localDate());
+  }
+  async function addEntry(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!supabase || !user || profile?.role !== 'worker') return;
+    const cents = kind === 'work' ? workValue : Math.round(Number(amount) * 100);
+    if (!description.trim() || !isValidAmount(cents)) return setNotice('Enter a description and a positive, valid amount.');
+    if (kind === 'work' && (!Number.isFinite(Number(quantity)) || Number(quantity) <= 0 || !Number.isFinite(Number(rate)) || Number(rate) <= 0)) return setNotice('Enter valid quantity and rate.');
+    setBusy(true); setNotice('');
+    const row = {
+      user_id: user.id, kind, description: description.trim(),
+      category: kind === 'work' ? category : null,
+      quantity: kind === 'work' ? Number(quantity) : null,
+      rate_cents: kind === 'work' ? Math.round(Number(rate) * 100) : null,
+      amount_cents: cents,
+      entry_date: entryDate || null, period_label: null,
+      source_code: kind === 'advance' ? (source.trim() || null) : null
+    };
+    // Keep the period label untouched during legacy-row corrections.
+    const { user_id: _owner, period_label: _period, ...updateValues } = row;
+    const query = editingId === null
+      ? supabase.from('ledger_entries').insert(row)
+      : supabase.from('ledger_entries').update(updateValues).eq('id', editingId).eq('user_id', user.id).select('id');
+    const { data, error } = await query;
+    if (error) setNotice(error.message);
+    else if (editingId !== null && (!data || data.length === 0)) setNotice('No row updated. Check your UPDATE policy in Supabase.');
+    else { const action = editingId === null ? 'saved' : 'updated'; resetForm(); setNotice(`Entry ${action}.`); await refresh(); }
+    setBusy(false);
+  }
+  async function removeEntry(id: number) {
+    if (!supabase || profile?.role !== 'worker' || !window.confirm('Delete this entry? A correction snapshot is retained in the audit table, but this changes your totals.')) return;
+    setBusy(true);
+    const { error } = await supabase.from('ledger_entries').delete().eq('id', id);
+    setNotice(error ? error.message : 'Entry deleted.');
+    await refresh(); setBusy(false);
+  }
+  function exportCsv() {
+    const rows = [['ID','Worker','Date','Period','Type','Description','Category','Quantity','Rate PHP','Amount PHP','Source','Worker Balance After PHP'], ...scopedEntries.map(e => [
+      String(e.id), workerName(e.user_id), e.entry_date ?? '', e.period_label ?? '', e.kind, e.description, e.category ?? '',
+      e.quantity == null ? '' : String(e.quantity), e.rate_cents == null ? '' : String(e.rate_cents/100),
+      String(e.amount_cents/100), e.source_code ?? '', String((runningBalance.get(e.id) ?? 0)/100)
+    ])];
+    const csv = rows.map(row => row.map(cell => `"${String(cell).replaceAll('"', '""')}"`).join(',')).join('\r\n');
+    const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8;' }));
+    const a = document.createElement('a'); a.href = url; a.download = 'sublimation-ledger.csv'; a.click(); URL.revokeObjectURL(url);
+  }
+
+  if (!supabase) return <main className="wrap"><div className="panel"><h1>Set up Supabase first</h1><p>Copy <code>.env.example</code> to <code>.env.local</code> and enter your project URL and publishable key. Restart the development server.</p></div></main>;
+  if (!ready) return <main className="wrap"><p>Loading session…</p></main>;
+  if (!user) return <main className="wrap narrow"><div className="panel">
+    <div className="eyebrow">PERSONAL LEDGER</div><h1>Sublimation Earnings Tracker</h1>
+    <p>Choose your account type to sign in securely with your email and password.</p>
+    <div className="authTabs" role="group" aria-label="Choose account type">
+      <button type="button" aria-pressed={loginRole === 'worker'} className={loginRole === 'worker' ? 'activeTab' : 'secondary'} onClick={() => { setLoginRole('worker'); changeAuthMode('login'); }}>Worker Login</button>
+      <button type="button" aria-pressed={loginRole === 'viewer'} className={loginRole === 'viewer' ? 'activeTab' : 'secondary'} onClick={() => { setLoginRole('viewer'); changeAuthMode('login'); }}>Owner Login</button>
+    </div>
+    <p className="roleDescription">{loginRole === 'viewer'
+      ? 'Owner / Viewer — read-only access to workers’ earnings and cash advances.'
+      : 'Worker — manage only your own work earnings and cash advances.'}</p>
+    {authMode === 'register' && <h2>{loginRole === 'viewer' ? 'Request Owner account' : 'Create Worker account'}</h2>}
+    {authMode === 'reset' && <h2>Reset password</h2>}
+    <form onSubmit={handleAuth}>
+      <label>Email address<input type="email" autoComplete="email" required placeholder="you@example.com" value={email} onChange={e => setEmail(e.target.value)} /></label>
+      {authMode !== 'reset' && <label>Password<input type="password" autoComplete={authMode === 'login' ? 'current-password' : 'new-password'} required minLength={authMode === 'register' ? 12 : undefined} value={password} onChange={e => setPassword(e.target.value)} /></label>}
+      {authMode === 'register' && <label>Confirm password<input type="password" autoComplete="new-password" required minLength={12} value={confirmPassword} onChange={e => setConfirmPassword(e.target.value)} /></label>}
+      <button disabled={busy} type="submit">{busy ? 'Please wait…' : authMode === 'login' ? (loginRole === 'viewer' ? 'Sign in as Owner' : 'Sign in as Worker') : authMode === 'register' ? (loginRole === 'viewer' ? 'Create account & request approval' : 'Create Worker account') : 'Send recovery email'}</button>
+    </form>
+    <div className="authLinks">
+      {authMode !== 'login' && <button className="linkButton" type="button" onClick={() => changeAuthMode('login')}>Back to sign in</button>}
+      {authMode === 'login' && <button className="linkButton" type="button" onClick={() => changeAuthMode('register')}>{loginRole === 'viewer' ? 'Create Owner account / Request access' : 'Create new Worker account'}</button>}
+      {authMode !== 'reset' && <button className="linkButton" type="button" onClick={() => changeAuthMode('reset')}>Forgot password / first-time password setup?</button>}
+    </div>
+    {authMode === 'register' && <p className="helpText">{loginRole === 'viewer' ? 'Owner requests are pending until a Supabase administrator approves them. Registration never grants Owner privileges automatically. If your email is already registered, sign in to that existing account instead.' : 'New accounts start as Workers. Confirmation may require an email.'}</p>}
+    {authMode === 'reset' && <p className="helpText">For existing magic-link accounts without a password, use a recovery link once. Recovery email is still subject to Supabase sending limits.</p>}
+    {notice && <p className="notice" role="status">{notice}</p>}
+  </div></main>;
+  if (!profile) return <main className="wrap"><div className="panel"><h1>Loading account role</h1><p>{profileError || 'Checking your account permissions…'}</p>{profileError && <button className="secondary" onClick={() => void supabase?.auth.signOut()}>Sign out</button>}</div></main>;
+  return <main className="wrap">
+    <header><div><div className="eyebrow">{isViewer ? 'SHOP OWNER • READ ONLY' : 'WORKER • PERSONAL LEDGER'}</div><h1>CIAGARS Earnings Tracker</h1><p>Logged in as {user.email} · {isViewer ? 'Owner / Viewer' : 'Worker'}</p></div><button className="secondary" onClick={() => void supabase?.auth.signOut()}>Sign out</button></header>
+    {isViewer && <section className="panel ownerFilter"><div><h2>Worker overview</h2><p>View all workers or choose one worker. Your account cannot add, edit, or delete transactions.</p></div><label>Worker<select value={workerFilter} onChange={e => { setWorkerFilter(e.target.value); setMonth(''); }}><option value="all">All workers (combined)</option>{workers.map(w => <option key={w.id} value={w.id}>{w.display_name || w.email}</option>)}</select></label></section>}
+    {profileError && <p className="notice">{profileError}</p>}
+    {!isViewer && (
+      <section className="panel ownerRequestPanel"><h2>Owner access request</h2>
+      <p>{ownerRequestStatus === 'pending' ? 'Your request is pending administrator approval. You remain a Worker until approved.' : ownerRequestStatus === 'rejected' ? 'A previous request was not approved. Contact your administrator.' : 'Already registered? You can request Owner access here; approval is required.'}</p>
+      {!ownerRequestStatus && <button className="secondary" type="button" disabled={busy} onClick={() => void requestOwnerAccess()}>Request Owner access</button>}
+      </section>
+    )}
+    <section className="panel passwordSettings">
+      <div><h2>Account security</h2><p>Sign in with your password next time. {showPasswordPanel ? 'Set a password below.' : 'You can set or change your password here while signed in.'}</p></div>
+      <button type="button" className="secondary" onClick={() => { setShowPasswordPanel(v => !v); setAuthNotice(''); }}>{showPasswordPanel ? 'Close' : 'Set / change password'}</button>
+      {showPasswordPanel && <form onSubmit={saveNewPassword} className="passwordForm">
+        <label>New password (12+ characters)<input type="password" autoComplete="new-password" minLength={12} required value={newPassword} onChange={e => setNewPassword(e.target.value)}/></label>
+        <label>Confirm new password<input type="password" autoComplete="new-password" minLength={12} required value={confirmNewPassword} onChange={e => setConfirmNewPassword(e.target.value)}/></label>
+        <button disabled={busy} type="submit">{busy ? 'Saving…' : 'Save password'}</button>
+      </form>}
+      {authNotice && <p className="notice" role="status">{authNotice}</p>}
+    </section>
+    <section className="stats">
+      <div className="stat"><span>Work earnings {month ? `(${selectedMonthLabel})` : '(all periods)'}</span><strong>{peso(monthlyTotals.work)}</strong></div>
+      <div className="stat"><span>Cash advances received {month ? `(${selectedMonthLabel})` : '(all periods)'}</span><strong>{peso(monthlyTotals.advance)}</strong></div>
+      <div className="stat"><span>Original opening balance (all periods)</span><strong>{peso(totals.opening)}</strong></div>
+      <div className="stat primary"><span>{isViewer ? 'Total outstanding worker balances' : balance >= 0 ? 'Still owed to you (all periods)' : 'Advance excess (all periods)'}</span><strong>{peso(isViewer ? totalOwed : Math.abs(balance))}</strong>{isViewer && totalAdvanceExcess > 0 && <small>Workers' advance excess: {peso(totalAdvanceExcess)}</small>}</div>
+    </section>
+    {!isViewer ? <div className="columns">
+      <section className="panel"><h2>{editingId === null ? 'Add ledger entry' : `Edit transaction #${editingId}`}</h2>{editingId !== null && <p className="warning">This correction will update your totals. Original values are recorded in the audit history.</p>}<form onSubmit={addEntry}>
+        <label>Transaction type<select value={kind} onChange={e => setKind(e.target.value as Kind)}><option value="work">Work earnings (+)</option><option value="advance">Cash advance (−)</option><option value="opening">Opening balance (+)</option></select></label>
+        <label>{kind === 'work' ? 'Project / Job' : 'Description'}<input required value={description} onChange={e => setDescription(e.target.value)} placeholder={kind === 'work' ? 'e.g. ZNHS jersey printing' : 'e.g. CA from S'} /></label>
+        {kind === 'work' ? <>
+          <label>Work category<select value={category} onChange={e => setCategory(e.target.value)}><option>Printing</option><option>Layout / Design</option><option>DTF</option><option>Print & Press</option><option>Tarpauline</option><option>Other</option></select></label>
+          <div className="two"><label>Quantity<input type="number" min="0.01" step="0.01" required value={quantity} onChange={e => setQuantity(e.target.value)} /></label><label>Rate (₱)<input type="number" min="0.01" step="0.01" required value={rate} onChange={e => setRate(e.target.value)} /></label></div>
+          <div className="calculated">Calculated earnings <strong>{Number.isFinite(workValue) ? peso(workValue) : '—'}</strong></div>
+        </> : <><label>Amount (₱)<input type="number" min="0.01" step="0.01" required value={amount} onChange={e => setAmount(e.target.value)} /></label>{kind === 'advance' && <label>Paid by / Source (optional)<input value={source} onChange={e => setSource(e.target.value)} placeholder="e.g. S or M" /></label>}</>}
+        <label>Date<input type="date" value={entryDate} onChange={e => setEntryDate(e.target.value)} /></label><button disabled={busy} type="submit">{busy ? 'Saving…' : editingId === null ? 'Save entry' : 'Save changes'}</button>{editingId !== null && <button type="button" className="secondary cancel" onClick={resetForm}>Cancel editing</button>}
+      </form></section>
+      <section className="panel"><h2>Ledger tools</h2><p>The balance updates after every entry. An advance larger than the available balance will be shown as an advance excess.</p><button className="secondary" onClick={exportCsv} disabled={!entries.length}>Export CSV backup</button><hr/><h3>Fresh ledger</h3><p>Record only your real work and cash advances. Historical sample-data import has been removed to prevent accidental re-import.</p></section>
+    </div> : <section className="panel"><h2>Owner access (read-only)</h2><p>Transactions belong to individual workers. You can review, filter, and export them. Editing and deleting are disabled for owner/viewer accounts at the database level.</p><button className="secondary" onClick={exportCsv} disabled={!scopedEntries.length}>Export selected workers CSV</button></section>}
+    <section className="panel"><div className="listHeader"><h2>Transaction history</h2><select aria-label="Filter transactions" value={filter} onChange={e => setFilter(e.target.value)}><option value="all">All transactions</option><option value="work">Work only</option><option value="advance">CA only</option><option value="opening">Opening only</option></select></div>
+      <div className="historyFilters"><label>Search<input type="search" placeholder="Job, source or category" value={search} onChange={e => setSearch(e.target.value)} /></label><label>Period<select value={month} onChange={e => setMonth(e.target.value)}><option value="">All periods</option>{monthChoices.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label><button type="button" className="secondary" onClick={() => { setSearch(''); setMonth(''); setFilter('all'); }}>Clear filters</button></div>
+      <div className="tablewrap"><table><thead><tr><th>Date / Period</th><th>Job / Description</th><th>Type</th><th>Amount</th><th>Balance after</th>{!isViewer && <th>Actions</th>}</tr></thead><tbody>
+        {visible.map(e => <tr key={e.id}><td>{e.entry_date ?? e.period_label ?? 'Not dated'}</td><td>{isViewer && <small className="workerTag">Worker: {workerName(e.user_id)}</small>}<strong>{e.description}</strong>{e.category && <small>{e.category}{e.quantity != null && e.rate_cents != null ? ` · ${e.quantity} × ${peso(e.rate_cents)}` : ''}</small>}{e.source_code && <small>Source: {e.source_code}</small>}</td><td>{e.kind === 'advance' ? 'Cash advance' : e.kind === 'work' ? 'Earnings' : 'Opening'}</td><td className={e.kind === 'advance' ? 'negative' : 'positive'}>{e.kind === 'advance' ? '−' : '+'}{peso(e.amount_cents)}</td><td className={((runningBalance.get(e.id) ?? 0) < 0) ? 'negative' : 'positive'}>{peso(runningBalance.get(e.id) ?? 0)}</td>{!isViewer && <td><div className="rowActions"><button className="secondary" disabled={busy} onClick={() => startEditing(e)}>Edit</button><button className="danger" disabled={busy} onClick={() => void removeEntry(e.id)}>Delete</button></div></td>}</tr>)}
+        {visible.length === 0 && <tr><td colSpan={isViewer ? 5 : 6}>No records found for this selection.</td></tr>}
+      </tbody></table></div>
+    </section>
+    {notice && <div className="notice" role="status">{notice}</div>}
+    <footer>{isViewer ? 'Owner/Viewer access is read-only. Balances reflect worker compensation, not shop profit.' : 'This ledger tracks compensation and advances, not business sales or net profit.'}</footer>
+  </main>;
+}
