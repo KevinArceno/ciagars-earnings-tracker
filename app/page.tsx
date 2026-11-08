@@ -25,6 +25,24 @@ type Entry = {
 const peso = (centavos: number) => new Intl.NumberFormat('en-PH', { style: 'currency', currency: 'PHP' }).format(centavos / 100);
 const localDate = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`; };
 
+// Use a stable production domain for Supabase email confirmation and recovery.
+// In local development, leave NEXT_PUBLIC_APP_URL unset to use localhost.
+function authRedirectUrl(): string {
+  const configured = process.env.NEXT_PUBLIC_APP_URL?.trim();
+  if (configured) {
+    try {
+      const parsed = new URL(configured);
+      if (parsed.protocol === 'https:' || (parsed.protocol === 'http:' && parsed.hostname === 'localhost')) {
+        return parsed.origin;
+      }
+    } catch {
+      // An invalid setting falls back to the current origin.
+    }
+  }
+  return window.location.origin;
+}
+
+
 export default function Home() {
   const [user, setUser] = useState<User | null>(null);
   const [ready, setReady] = useState(false);
@@ -214,7 +232,7 @@ export default function Home() {
         const registeringOwner = loginRole === 'viewer';
         const { data, error } = await supabase.auth.signUp({
           email: cleanEmail, password,
-          options: { emailRedirectTo: window.location.origin, data: { requested_role: registeringOwner ? 'viewer' : 'worker' } }
+          options: { emailRedirectTo: authRedirectUrl(), data: { requested_role: registeringOwner ? 'viewer' : 'worker' } }
         });
         if (error) { setNotice(error.message); return; }
         if (registeringOwner) {
@@ -226,7 +244,7 @@ export default function Home() {
         } else setNotice('Worker account created. You are signed in.');
       } else {
         const { error } = await supabase.auth.resetPasswordForEmail(cleanEmail, {
-          redirectTo: window.location.origin
+          redirectTo: authRedirectUrl()
         });
         setNotice(error ? error.message : 'If this email belongs to an account, a recovery link will be sent. Email limits still apply to recovery messages.');
       }
@@ -355,15 +373,13 @@ export default function Home() {
   </div></main>;
   if (!profile) return <main className="wrap"><div className="panel"><h1>Loading account role</h1><p>{profileError || 'Checking your account permissions…'}</p>{profileError && <button className="secondary" onClick={() => void supabase?.auth.signOut()}>Sign out</button>}</div></main>;
   return <main className="wrap">
-    <header><div><div className="eyebrow">{isViewer ? 'SHOP OWNER • READ ONLY' : 'WORKER • PERSONAL LEDGER'}</div><h1>CIAGARS Earnings Tracker</h1><p>Logged in as {user.email} · {isViewer ? 'Owner / Viewer' : 'Worker'}</p></div><button className="secondary" onClick={() => void supabase?.auth.signOut()}>Sign out</button></header>
+    <header><div><div className="eyebrow">{isViewer ? 'SHOP OWNER • READ ONLY' : 'WORKER • PERSONAL LEDGER'}</div><h1>Sublimation Earnings Tracker</h1><p>Logged in as {user.email} · {isViewer ? 'Owner / Viewer' : 'Worker'}</p></div><button className="secondary" onClick={() => void supabase?.auth.signOut()}>Sign out</button></header>
     {isViewer && <section className="panel ownerFilter"><div><h2>Worker overview</h2><p>View all workers or choose one worker. Your account cannot add, edit, or delete transactions.</p></div><label>Worker<select value={workerFilter} onChange={e => { setWorkerFilter(e.target.value); setMonth(''); }}><option value="all">All workers (combined)</option>{workers.map(w => <option key={w.id} value={w.id}>{w.display_name || w.email}</option>)}</select></label></section>}
     {profileError && <p className="notice">{profileError}</p>}
-    {!isViewer && (
-      <section className="panel ownerRequestPanel"><h2>Owner access request</h2>
+    {!isViewer && <section className="panel ownerRequestPanel"><h2>Owner access request</h2>
       <p>{ownerRequestStatus === 'pending' ? 'Your request is pending administrator approval. You remain a Worker until approved.' : ownerRequestStatus === 'rejected' ? 'A previous request was not approved. Contact your administrator.' : 'Already registered? You can request Owner access here; approval is required.'}</p>
       {!ownerRequestStatus && <button className="secondary" type="button" disabled={busy} onClick={() => void requestOwnerAccess()}>Request Owner access</button>}
-      </section>
-    )}
+    </section>}
     <section className="panel passwordSettings">
       <div><h2>Account security</h2><p>Sign in with your password next time. {showPasswordPanel ? 'Set a password below.' : 'You can set or change your password here while signed in.'}</p></div>
       <button type="button" className="secondary" onClick={() => { setShowPasswordPanel(v => !v); setAuthNotice(''); }}>{showPasswordPanel ? 'Close' : 'Set / change password'}</button>
