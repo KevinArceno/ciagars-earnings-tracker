@@ -345,7 +345,7 @@ export default function Home() {
   if (!supabase) return <main className="wrap"><div className="panel"><h1>Set up Supabase first</h1><p>Copy <code>.env.example</code> to <code>.env.local</code> and enter your project URL and publishable key. Restart the development server.</p></div></main>;
   if (!ready) return <main className="wrap"><p>Loading session…</p></main>;
   if (!user) return <main className="wrap narrow"><div className="panel">
-    <div className="eyebrow">PERSONAL LEDGER</div><h1>Sublimation Earnings Tracker</h1>
+    <div className="eyebrow">PERSONAL LEDGER</div><h1>CIAGARS Sublimation Earnings Tracker</h1>
     <p>Choose your account type to sign in securely with your email and password.</p>
     <div className="authTabs" role="group" aria-label="Choose account type">
       <button type="button" aria-pressed={loginRole === 'worker'} className={loginRole === 'worker' ? 'activeTab' : 'secondary'} onClick={() => { setLoginRole('worker'); changeAuthMode('login'); }}>Worker Login</button>
@@ -373,7 +373,7 @@ export default function Home() {
   </div></main>;
   if (!profile) return <main className="wrap"><div className="panel"><h1>Loading account role</h1><p>{profileError || 'Checking your account permissions…'}</p>{profileError && <button className="secondary" onClick={() => void supabase?.auth.signOut()}>Sign out</button>}</div></main>;
   return <main className="wrap">
-    <header><div><div className="eyebrow">{isViewer ? 'SHOP OWNER • READ ONLY' : 'WORKER • PERSONAL LEDGER'}</div><h1>Sublimation Earnings Tracker</h1><p>Logged in as {user.email} · {isViewer ? 'Owner / Viewer' : 'Worker'}</p></div><button className="secondary" onClick={() => void supabase?.auth.signOut()}>Sign out</button></header>
+    <header><div><div className="eyebrow">{isViewer ? 'SHOP OWNER • READ ONLY' : 'WORKER • PERSONAL LEDGER'}</div><h1>CIAGARS Sublimation Earnings Tracker</h1><p>Logged in as {user.email} · {isViewer ? 'Owner / Viewer' : 'Worker'}</p></div><button className="secondary" onClick={() => void supabase?.auth.signOut()}>Sign out</button></header>
     {isViewer && <section className="panel ownerFilter"><div><h2>Worker overview</h2><p>View all workers or choose one worker. Your account cannot add, edit, or delete transactions.</p></div><label>Worker<select value={workerFilter} onChange={e => { setWorkerFilter(e.target.value); setMonth(''); }}><option value="all">All workers (combined)</option>{workers.map(w => <option key={w.id} value={w.id}>{w.display_name || w.email}</option>)}</select></label></section>}
     {profileError && <p className="notice">{profileError}</p>}
     {!isViewer && <section className="panel ownerRequestPanel"><h2>Owner access request</h2>
@@ -401,7 +401,7 @@ export default function Home() {
         <label>Transaction type<select value={kind} onChange={e => setKind(e.target.value as Kind)}><option value="work">Work earnings (+)</option><option value="advance">Cash advance (−)</option><option value="opening">Opening balance (+)</option></select></label>
         <label>{kind === 'work' ? 'Project / Job' : 'Description'}<input required value={description} onChange={e => setDescription(e.target.value)} placeholder={kind === 'work' ? 'e.g. ZNHS jersey printing' : 'e.g. CA from S'} /></label>
         {kind === 'work' ? <>
-          <label>Work category<select value={category} onChange={e => setCategory(e.target.value)}><option>Printing</option><option>Layout / Design</option><option>DTF</option><option>Print & Press</option><option>Tarpauline</option><option>Sewing</option><option>Other</option></select></label>
+          <label>Work category<select value={category} onChange={e => setCategory(e.target.value)}><option>Printing</option><option>Layout / Design</option><option>DTF</option><option>Print & Press</option><option>Tarpaulin</option><option>Tahi jersey</option><option>Tahi Polo</option><option>Tahi pants</option><option>Tahi T-shirt</option><option>Tahi Short</option><option>Tahi Jacket</option><option>Tahi hooide</option><option>Other</option></select></label>
           <div className="two"><label>Quantity<input type="number" min="0.01" step="0.01" required value={quantity} onChange={e => setQuantity(e.target.value)} /></label><label>Rate (₱)<input type="number" min="0.01" step="0.01" required value={rate} onChange={e => setRate(e.target.value)} /></label></div>
           <div className="calculated">Calculated earnings <strong>{Number.isFinite(workValue) ? peso(workValue) : '—'}</strong></div>
         </> : <><label>Amount (₱)<input type="number" min="0.01" step="0.01" required value={amount} onChange={e => setAmount(e.target.value)} /></label>{kind === 'advance' && <label>Paid by / Source (optional)<input value={source} onChange={e => setSource(e.target.value)} placeholder="e.g. S or M" /></label>}</>}
