@@ -1,8 +1,12 @@
 import type { Metadata } from 'next';
 import './globals.css';
+
 export const metadata: Metadata = {
-  title: 'Sublimation Earnings Tracker',
-  description: 'Personal work earnings and cash advance ledger'
+  title: 'CIAGARS Earnings Tracker',
+  description: 'Personal work earnings and cash advance ledger',
+  icons: {
+    icon: '/icon.png',
+  },
 };
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   return <html lang="en"><body>{children}</body></html>;
