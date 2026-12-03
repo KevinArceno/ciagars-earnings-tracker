@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { User } from '@supabase/supabase-js';
 import { supabase } from '@/lib/supabase';
+import Reports from './reports';
 
 type Kind = 'opening' | 'work' | 'advance';
 type AppUser = { id: string; email: string; display_name: string | null; role: 'worker' | 'viewer' };
@@ -75,14 +76,29 @@ export default function Home() {
   const [filter, setFilter] = useState('all');
   const [search, setSearch] = useState('');
   const [month, setMonth] = useState('');
+  const [page, setPage] = useState(1);
+  const [dark, setDark] = useState(false);
+  const [loadingEntries, setLoadingEntries] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
 
+  useEffect(() => { setDark(localStorage.getItem('ciagars-theme') === 'dark'); }, []);
+  useEffect(() => { document.documentElement.dataset.theme = dark ? 'dark' : 'light'; }, [dark]);
+  useEffect(() => { setPage(1); }, [filter, search, month, workerFilter]);
   async function refresh() {
     if (!supabase || !user || !profile) return;
-    const query = supabase.from('ledger_entries').select('*').order('id', { ascending: true });
-    const { data, error } = await (profile.role === 'viewer' ? query : query.eq('user_id', user.id));
-    if (error) setNotice(error.message);
-    else setEntries((data ?? []) as Entry[]);
+    setLoadingEntries(true);
+    try {
+      const all: Entry[] = [];
+      for (let offset = 0; ; offset += 500) {
+        const query = supabase.from('ledger_entries').select('*').order('id', { ascending: true }).range(offset, offset + 499);
+        const { data, error } = await (profile.role === 'viewer' ? query : query.eq('user_id', user.id));
+        if (error) throw error;
+        all.push(...(data ?? []) as Entry[]);
+        if (!data || data.length < 500) break;
+      }
+      setEntries(all);
+    } catch (error) { setNotice(error instanceof Error ? error.message : 'Could not load ledger. Please refresh.'); }
+    finally { setLoadingEntries(false); }
   }
   useEffect(() => {
     if (!supabase) { setReady(true); return; }
@@ -181,6 +197,9 @@ export default function Home() {
     (!search || `${e.description} ${e.category ?? ''} ${e.source_code ?? ''} ${e.period_label ?? ''}`.toLowerCase().includes(search.toLowerCase())) &&
     inSelectedMonth(e)
   ).slice().reverse();
+  const pageCount = Math.max(1, Math.ceil(visible.length / 15));
+  const currentPage = Math.min(page, pageCount);
+  const pageEntries = visible.slice((currentPage - 1) * 15, currentPage * 15);
   const runningBalance = new Map<number, number>();
   const runningByUser = new Map<string, number>();
   for (const item of entries) {
@@ -288,7 +307,7 @@ export default function Home() {
     setAmount(String(entry.amount_cents / 100));
     setSource(entry.source_code ?? '');
     setEntryDate(entry.entry_date ?? ''); // Do not manufacture dates for legacy rows.
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    document.getElementById('entry-form')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     setNotice(`Editing transaction #${entry.id}. Its history will be preserved.`);
   }
   function resetForm() {
@@ -299,7 +318,7 @@ export default function Home() {
   }
   async function addEntry(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!supabase || !user || profile?.role !== 'worker') return;
+    if (!supabase || !user || profile?.role !== 'worker' || busy) return;
     const cents = kind === 'work' ? workValue : Math.round(Number(amount) * 100);
     if (!description.trim() || !isValidAmount(cents)) return setNotice('Enter a description and a positive, valid amount.');
     if (kind === 'work' && (!Number.isFinite(Number(quantity)) || Number(quantity) <= 0 || !Number.isFinite(Number(rate)) || Number(rate) <= 0)) return setNotice('Enter valid quantity and rate.');
@@ -325,27 +344,27 @@ export default function Home() {
     setBusy(false);
   }
   async function removeEntry(id: number) {
-    if (!supabase || profile?.role !== 'worker' || !window.confirm('Delete this entry? A correction snapshot is retained in the audit table, but this changes your totals.')) return;
+    if (!supabase || profile?.role !== 'worker' || !window.confirm('Delete this entry? This changes your totals. A correction snapshot is retained only if the audit trigger is installed.')) return;
     setBusy(true);
-    const { error } = await supabase.from('ledger_entries').delete().eq('id', id);
-    setNotice(error ? error.message : 'Entry deleted.');
+    const { data, error } = await supabase.from('ledger_entries').delete().eq('id', id).eq('user_id', user!.id).select('id');
+    setNotice(error ? error.message : data?.length ? 'Entry deleted.' : 'No entry deleted. Check permissions.');
     await refresh(); setBusy(false);
   }
-  function exportCsv() {
-    const rows = [['ID','Worker','Date','Period','Type','Description','Category','Quantity','Rate PHP','Amount PHP','Source','Worker Balance After PHP'], ...scopedEntries.map(e => [
+  function exportCsv(filtered = false) {
+    const rows = [['ID','Worker','Date','Period','Type','Description','Category','Quantity','Rate PHP','Amount PHP','Source','Worker Balance After PHP'], ...(filtered ? visible : scopedEntries).map(e => [
       String(e.id), workerName(e.user_id), e.entry_date ?? '', e.period_label ?? '', e.kind, e.description, e.category ?? '',
       e.quantity == null ? '' : String(e.quantity), e.rate_cents == null ? '' : String(e.rate_cents/100),
       String(e.amount_cents/100), e.source_code ?? '', String((runningBalance.get(e.id) ?? 0)/100)
     ])];
-    const csv = rows.map(row => row.map(cell => `"${String(cell).replaceAll('"', '""')}"`).join(',')).join('\r\n');
-    const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8;' }));
-    const a = document.createElement('a'); a.href = url; a.download = 'sublimation-ledger.csv'; a.click(); URL.revokeObjectURL(url);
+    const csv = rows.map(row => row.map(cell => `"${(/^[\s]*[=+@-]/.test(String(cell)) && !/^-?\d+(\.\d+)?$/.test(String(cell)) ? "'" + cell : String(cell)).replaceAll('"', '""')}"`).join(',')).join('\r\n');
+    const url = URL.createObjectURL(new Blob(['\uFEFF', csv], { type: 'text/csv;charset=utf-8;' }));
+    const a = document.createElement('a'); a.href = url; a.download = `ciagars-${localDate()}${filtered ? '-filtered' : ''}.csv`; a.click(); URL.revokeObjectURL(url);
   }
 
   if (!supabase) return <main className="wrap"><div className="panel"><h1>Set up Supabase first</h1><p>Copy <code>.env.example</code> to <code>.env.local</code> and enter your project URL and publishable key. Restart the development server.</p></div></main>;
   if (!ready) return <main className="wrap"><p>Loading session…</p></main>;
   if (!user) return <main className="wrap narrow"><div className="panel">
-    <div className="eyebrow">PERSONAL LEDGER</div><h1>CIAGARS Sublimation Earnings Tracker</h1>
+    <div className="eyebrow">PERSONAL LEDGER</div><h1>CIAGARS Earnings Tracker</h1>
     <p>Choose your account type to sign in securely with your email and password.</p>
     <div className="authTabs" role="group" aria-label="Choose account type">
       <button type="button" aria-pressed={loginRole === 'worker'} className={loginRole === 'worker' ? 'activeTab' : 'secondary'} onClick={() => { setLoginRole('worker'); changeAuthMode('login'); }}>Worker Login</button>
@@ -373,10 +392,39 @@ export default function Home() {
   </div></main>;
   if (!profile) return <main className="wrap"><div className="panel"><h1>Loading account role</h1><p>{profileError || 'Checking your account permissions…'}</p>{profileError && <button className="secondary" onClick={() => void supabase?.auth.signOut()}>Sign out</button>}</div></main>;
   return <main className="wrap">
-    <header><div><div className="eyebrow">{isViewer ? 'SHOP OWNER • READ ONLY' : 'WORKER • PERSONAL LEDGER'}</div><h1>CIAGARS Sublimation Earnings Tracker</h1><p>Logged in as {user.email} · {isViewer ? 'Owner / Viewer' : 'Worker'}</p></div><button className="secondary" onClick={() => void supabase?.auth.signOut()}>Sign out</button></header>
+    <header><div><div className="eyebrow">{isViewer ? 'SHOP OWNER • READ ONLY' : 'WORKER • PERSONAL LEDGER'}</div><h1>CIAGARS Earnings Tracker version 3</h1><p>Logged in as {user.email} · {isViewer ? 'Owner / Viewer' : 'Worker'}</p></div><div className="headerActions"><button className="secondary" onClick={() => { localStorage.setItem('ciagars-theme', dark ? 'light' : 'dark'); setDark(!dark); }} aria-label="Toggle color theme">{dark ? 'Light mode' : 'Dark mode'}</button><button className="secondary" onClick={() => void supabase?.auth.signOut()}>Sign out</button></div></header><nav className="quickNav" aria-label="Dashboard navigation"><a href="#overview">Overview</a>{!isViewer && <a href="#entry-form">Add entry</a>}<a href="#reports">Reports</a><a href="#history">Transactions</a><a href="#settings">Settings</a><button className="secondary" disabled={loadingEntries} onClick={() => void refresh()}>{loadingEntries ? 'Refreshing…' : 'Refresh'}</button></nav>
     {isViewer && <section className="panel ownerFilter"><div><h2>Worker overview</h2><p>View all workers or choose one worker.</p></div><label>Worker<select value={workerFilter} onChange={e => { setWorkerFilter(e.target.value); setMonth(''); }}><option value="all">All workers (combined)</option>{workers.map(w => <option key={w.id} value={w.id}>{w.display_name || w.email}</option>)}</select></label></section>}
     {profileError && <p className="notice">{profileError}</p>}
-    {!isViewer && <section className="panel ownerRequestPanel"><h2>Owner access request</h2>
+    <section className="stats" id="overview" aria-label="Earnings summary">
+      <div className="stat"><span>Work earnings {month ? `(${selectedMonthLabel})` : '(all periods)'}</span><strong>{peso(monthlyTotals.work)}</strong></div>
+      <div className="stat"><span>Cash advances received {month ? `(${selectedMonthLabel})` : '(all periods)'}</span><strong>{peso(monthlyTotals.advance)}</strong></div>
+      <div className="stat"><span>Original opening balance (all periods)</span><strong>{peso(totals.opening)}</strong></div>
+      <div className="stat primary"><span>{isViewer ? 'Total outstanding worker balances' : balance >= 0 ? 'Still owed to you (all periods)' : 'Advance excess (all periods)'}</span><strong>{peso(isViewer ? totalOwed : Math.abs(balance))}</strong>{isViewer && totalAdvanceExcess > 0 && <small>Workers' advance excess: {peso(totalAdvanceExcess)}</small>}</div>
+    </section>
+    <section className="panel activity"><h2>Earnings vs. advances</h2><p>{selectedMonthLabel} · excludes opening balances</p>{([['Work earnings', monthlyTotals.work, 'work'], ['Cash advances', monthlyTotals.advance, 'advance']] as const).map(([label, value, type]) => <div className="barRow" key={type}><div><span>{label}</span><strong>{peso(value)}</strong></div><div className="barTrack"><div className={`barFill ${type}`} style={{width: `${value / Math.max(1, monthlyTotals.work, monthlyTotals.advance) * 100}%`}} /></div></div>)}</section>
+    <Reports key={user.id} entries={scopedEntries} workerName={workerName} isViewer={isViewer} scope={isViewer && workerFilter === 'all' ? 'All workers' : workerName(isViewer ? workerFilter : user.id)} loading={loadingEntries} today={localDate()} />
+    {!isViewer ? <div className="columns">
+      <section className="panel" id="entry-form"><h2>{editingId === null ? 'Add ledger entry' : `Edit transaction #${editingId}`}</h2>{editingId !== null && <p className="warning">This correction will update your totals. Original values are recorded if the database audit trigger is installed.</p>}<form onSubmit={addEntry}>
+        <label>Transaction type<select value={kind} onChange={e => setKind(e.target.value as Kind)}><option value="work">Work earnings (+)</option><option value="advance">Cash advance (−)</option><option value="opening">Opening balance (+)</option></select></label>
+        <label>{kind === 'work' ? 'Project / Job' : 'Description'}<input required value={description} onChange={e => setDescription(e.target.value)} placeholder={kind === 'work' ? 'e.g. ZNHS jersey printing' : 'e.g. CA from S'} /></label>
+        {kind === 'work' ? <>
+          <label>Work category<select value={category} onChange={e => setCategory(e.target.value)}><option>Printing</option><option>Layout / Design</option><option>DTF</option><option>Print & Press</option><option>Tarpaulin</option><option>Tahi jersey</option><option>Tahi Polo</option><option>Tahi pants</option><option>Tahi T-shirt</option><option>Tahi Short</option><option>Tahi Jacket</option><option value="Tahi hooide">Tahi hoodie</option><option>heat press</option><option>Other</option></select></label>
+          <div className="two"><label>Quantity<input type="number" min="0.01" step="0.01" required value={quantity} onChange={e => setQuantity(e.target.value)} /></label><label>Rate (₱)<input type="number" min="0.01" step="0.01" required value={rate} onChange={e => setRate(e.target.value)} /></label></div>
+          <div className="calculated">Calculated earnings <strong>{Number.isFinite(workValue) ? peso(workValue) : '—'}</strong></div>
+        </> : <><label>Amount (₱)<input type="number" min="0.01" step="0.01" required value={amount} onChange={e => setAmount(e.target.value)} /></label>{kind === 'advance' && <label>Paid by / Source (optional)<input value={source} onChange={e => setSource(e.target.value)} placeholder="e.g. S or M" /></label>}</>}
+        <label>Date<input type="date" value={entryDate} onChange={e => setEntryDate(e.target.value)} /></label><button disabled={busy} type="submit">{busy ? 'Saving…' : editingId === null ? 'Save entry' : 'Save changes'}</button>{editingId !== null && <button type="button" className="secondary cancel" onClick={resetForm}>Cancel editing</button>}
+      </form></section>
+      <section className="panel"><h2>Ledger tools</h2><p>The balance updates after every entry. An advance larger than the available balance will be shown as an advance excess.</p><button className="secondary" onClick={() => exportCsv()} disabled={!entries.length}>Export CSV backup</button><hr/></section>
+    </div> : <section className="panel"><h2>Owner access (read-only)</h2><p>Transactions belong to individual workers. You can review, filter, and export them.</p><button className="secondary" onClick={() => exportCsv()} disabled={!scopedEntries.length}>Export selected workers CSV</button></section>}
+    <section className="panel" id="history"><div className="listHeader"><h2>Transaction history</h2><select aria-label="Filter transactions" value={filter} onChange={e => setFilter(e.target.value)}><option value="all">All transactions</option><option value="work">Work only</option><option value="advance">CA only</option><option value="opening">Opening only</option></select></div>
+      <div className="historyFilters"><label>Search<input type="search" placeholder="Job, source or category" value={search} onChange={e => setSearch(e.target.value)} /></label><label>Period<select value={month} onChange={e => setMonth(e.target.value)}><option value="">All periods</option>{monthChoices.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label><button type="button" className="secondary" onClick={() => { setSearch(''); setMonth(''); setFilter('all'); }}>Clear filters</button></div>
+      <div className="historyMeta"><span>{visible.length} transactions · {selectedMonthLabel}</span><button className="secondary" disabled={!visible.length} onClick={() => exportCsv(true)}>Export filtered CSV</button></div><div className="tablewrap" tabIndex={0} role="region" aria-label="Transaction table"><table><thead><tr><th>Date / Period</th><th>Job / Description</th><th>Type</th><th>Amount</th><th>Balance after</th>{!isViewer && <th>Actions</th>}</tr></thead><tbody>
+        {pageEntries.map(e => <tr key={e.id}><td>{e.entry_date ?? e.period_label ?? 'Not dated'}</td><td>{isViewer && <small className="workerTag">Worker: {workerName(e.user_id)}</small>}<strong>{e.description}</strong>{e.category && <small>{e.category}{e.quantity != null && e.rate_cents != null ? ` · ${e.quantity} × ${peso(e.rate_cents)}` : ''}</small>}{e.source_code && <small>Source: {e.source_code}</small>}</td><td><span className={`typeBadge ${e.kind}`}>{e.kind === 'advance' ? 'Cash advance' : e.kind === 'work' ? 'Earnings' : 'Opening'}</span></td><td className={e.kind === 'advance' ? 'negative' : 'positive'}>{e.kind === 'advance' ? '−' : '+'}{peso(e.amount_cents)}</td><td className={((runningBalance.get(e.id) ?? 0) < 0) ? 'negative' : 'positive'}>{peso(runningBalance.get(e.id) ?? 0)}</td>{!isViewer && <td><div className="rowActions"><button className="secondary" disabled={busy} onClick={() => startEditing(e)}>Edit</button><button className="danger" disabled={busy} onClick={() => void removeEntry(e.id)}>Delete</button></div></td>}</tr>)}
+        {visible.length === 0 && <tr><td colSpan={isViewer ? 5 : 6}>{loadingEntries ? 'Loading transactions…' : 'No records found for this selection.'}</td></tr>}
+      </tbody></table></div><div className="pagination"><span>Page {currentPage} of {pageCount}</span><button className="secondary" disabled={currentPage === 1} onClick={() => setPage(currentPage - 1)}>Previous</button><button className="secondary" disabled={currentPage === pageCount} onClick={() => setPage(currentPage + 1)}>Next</button></div>
+    </section>
+    {notice && <div className="notice" role="status">{notice}</div>}
+    <div id="settings" className="settingsGroup">    {!isViewer && <section className="panel ownerRequestPanel"><h2>Owner access request</h2>
       <p>{ownerRequestStatus === 'pending' ? 'Your request is pending administrator approval. You remain a Worker until approved.' : ownerRequestStatus === 'rejected' ? 'A previous request was not approved. Contact your administrator.' : 'Already registered? You can request Owner access here; approval is required.'}</p>
       {!ownerRequestStatus && <button className="secondary" type="button" disabled={busy} onClick={() => void requestOwnerAccess()}>Request Owner access</button>}
     </section>}
@@ -390,33 +438,7 @@ export default function Home() {
       </form>}
       {authNotice && <p className="notice" role="status">{authNotice}</p>}
     </section>
-    <section className="stats">
-      <div className="stat"><span>Work earnings {month ? `(${selectedMonthLabel})` : '(all periods)'}</span><strong>{peso(monthlyTotals.work)}</strong></div>
-      <div className="stat"><span>Cash advances received {month ? `(${selectedMonthLabel})` : '(all periods)'}</span><strong>{peso(monthlyTotals.advance)}</strong></div>
-      <div className="stat"><span>Original opening balance (all periods)</span><strong>{peso(totals.opening)}</strong></div>
-      <div className="stat primary"><span>{isViewer ? 'Total outstanding worker balances' : balance >= 0 ? 'Still owed to you (all periods)' : 'Advance excess (all periods)'}</span><strong>{peso(isViewer ? totalOwed : Math.abs(balance))}</strong>{isViewer && totalAdvanceExcess > 0 && <small>Workers' advance excess: {peso(totalAdvanceExcess)}</small>}</div>
-    </section>
-    {!isViewer ? <div className="columns">
-      <section className="panel"><h2>{editingId === null ? 'Add ledger entry' : `Edit transaction #${editingId}`}</h2>{editingId !== null && <p className="warning">This correction will update your totals. Original values are recorded in the audit history.</p>}<form onSubmit={addEntry}>
-        <label>Transaction type<select value={kind} onChange={e => setKind(e.target.value as Kind)}><option value="work">Work earnings (+)</option><option value="advance">Cash advance (−)</option><option value="opening">Opening balance (+)</option></select></label>
-        <label>{kind === 'work' ? 'Project / Job' : 'Description'}<input required value={description} onChange={e => setDescription(e.target.value)} placeholder={kind === 'work' ? 'e.g. ZNHS jersey printing' : 'e.g. CA from S'} /></label>
-        {kind === 'work' ? <>
-          <label>Work category<select value={category} onChange={e => setCategory(e.target.value)}><option>Printing</option><option>Layout / Design</option><option>DTF</option><option>Print & Press</option><option>Tarpaulin</option><option>Tahi jersey</option><option>Tahi Polo</option><option>Tahi pants</option><option>Tahi T-shirt</option><option>Tahi Short</option><option>Tahi Jacket</option><option>Tahi hooide</option><option>heat press</option><option>Other</option></select></label>
-          <div className="two"><label>Quantity<input type="number" min="0.01" step="0.01" required value={quantity} onChange={e => setQuantity(e.target.value)} /></label><label>Rate (₱)<input type="number" min="0.01" step="0.01" required value={rate} onChange={e => setRate(e.target.value)} /></label></div>
-          <div className="calculated">Calculated earnings <strong>{Number.isFinite(workValue) ? peso(workValue) : '—'}</strong></div>
-        </> : <><label>Amount (₱)<input type="number" min="0.01" step="0.01" required value={amount} onChange={e => setAmount(e.target.value)} /></label>{kind === 'advance' && <label>Paid by / Source (optional)<input value={source} onChange={e => setSource(e.target.value)} placeholder="e.g. S or M" /></label>}</>}
-        <label>Date<input type="date" value={entryDate} onChange={e => setEntryDate(e.target.value)} /></label><button disabled={busy} type="submit">{busy ? 'Saving…' : editingId === null ? 'Save entry' : 'Save changes'}</button>{editingId !== null && <button type="button" className="secondary cancel" onClick={resetForm}>Cancel editing</button>}
-      </form></section>
-      <section className="panel"><h2>Ledger tools</h2><p>The balance updates after every entry. An advance larger than the available balance will be shown as an advance excess.</p><button className="secondary" onClick={exportCsv} disabled={!entries.length}>Export CSV backup</button><hr/></section>
-    </div> : <section className="panel"><h2>Owner access (read-only)</h2><p>Transactions belong to individual workers. You can review, filter, and export them.</p><button className="secondary" onClick={exportCsv} disabled={!scopedEntries.length}>Export selected workers CSV</button></section>}
-    <section className="panel"><div className="listHeader"><h2>Transaction history</h2><select aria-label="Filter transactions" value={filter} onChange={e => setFilter(e.target.value)}><option value="all">All transactions</option><option value="work">Work only</option><option value="advance">CA only</option><option value="opening">Opening only</option></select></div>
-      <div className="historyFilters"><label>Search<input type="search" placeholder="Job, source or category" value={search} onChange={e => setSearch(e.target.value)} /></label><label>Period<select value={month} onChange={e => setMonth(e.target.value)}><option value="">All periods</option>{monthChoices.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label><button type="button" className="secondary" onClick={() => { setSearch(''); setMonth(''); setFilter('all'); }}>Clear filters</button></div>
-      <div className="tablewrap"><table><thead><tr><th>Date / Period</th><th>Job / Description</th><th>Type</th><th>Amount</th><th>Balance after</th>{!isViewer && <th>Actions</th>}</tr></thead><tbody>
-        {visible.map(e => <tr key={e.id}><td>{e.entry_date ?? e.period_label ?? 'Not dated'}</td><td>{isViewer && <small className="workerTag">Worker: {workerName(e.user_id)}</small>}<strong>{e.description}</strong>{e.category && <small>{e.category}{e.quantity != null && e.rate_cents != null ? ` · ${e.quantity} × ${peso(e.rate_cents)}` : ''}</small>}{e.source_code && <small>Source: {e.source_code}</small>}</td><td>{e.kind === 'advance' ? 'Cash advance' : e.kind === 'work' ? 'Earnings' : 'Opening'}</td><td className={e.kind === 'advance' ? 'negative' : 'positive'}>{e.kind === 'advance' ? '−' : '+'}{peso(e.amount_cents)}</td><td className={((runningBalance.get(e.id) ?? 0) < 0) ? 'negative' : 'positive'}>{peso(runningBalance.get(e.id) ?? 0)}</td>{!isViewer && <td><div className="rowActions"><button className="secondary" disabled={busy} onClick={() => startEditing(e)}>Edit</button><button className="danger" disabled={busy} onClick={() => void removeEntry(e.id)}>Delete</button></div></td>}</tr>)}
-        {visible.length === 0 && <tr><td colSpan={isViewer ? 5 : 6}>No records found for this selection.</td></tr>}
-      </tbody></table></div>
-    </section>
-    {notice && <div className="notice" role="status">{notice}</div>}
+</div>
     <footer>{isViewer ? 'Owner/Viewer access is read-only. Balances reflect worker compensation, not shop profit.' : 'This ledger tracks compensation and advances, not business sales or net profit.'}</footer>
   </main>;
 }

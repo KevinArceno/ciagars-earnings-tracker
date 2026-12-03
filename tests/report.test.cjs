@@ -1,0 +1,13 @@
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+const ts=require('typescript');
+const fs=require('node:fs');
+const Module=require('node:module');
+const source=ts.transpileModule(fs.readFileSync('lib/report.ts','utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS}}).outputText;
+const compiled=new Module('report');compiled._compile(source,'report.js');
+const {summarize,selectPeriod,periodBounds}=compiled.exports;
+const rows=[{kind:'opening',amount_cents:1000,entry_date:null},{kind:'work',amount_cents:5000,entry_date:'2026-12-01'},{kind:'advance',amount_cents:2000,entry_date:'2026-12-03'},{kind:'work',amount_cents:1000,entry_date:'2027-01-01'}];
+test('integer-centavo totals and balance',()=>assert.deepEqual(summarize(rows),{opening:1000,work:6000,advance:2000,count:4,net:4000,balance:5000}));
+test('inclusive dates, no invented historical dates',()=>{assert.equal(selectPeriod(rows,'2026-12-01','2026-12-03').length,2);assert.equal(selectPeriod(rows,'','').length,4);assert.equal(selectPeriod(rows,'','2026-12-01').length,1);});
+test('Monday week boundary and leap month',()=>{assert.deepEqual(periodBounds('week','2026-12-03'),['2026-11-30','2026-12-06']);assert.deepEqual(periodBounds('month','2028-02-01'),['2028-02-01','2028-02-29']);assert.deepEqual(periodBounds('year','2026-12-03'),['2026-01-01','2026-12-31']);});
+test('advance excess remains negative',()=>assert.equal(summarize([rows[2]]).net,-2000));
