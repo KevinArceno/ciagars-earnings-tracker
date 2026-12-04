@@ -1,9 +1,12 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, useRef } from 'react';
 import type { User } from '@supabase/supabase-js';
 import { supabase } from '@/lib/supabase';
 import Reports from './reports';
+import {philippineDate, monthlyStatement, shiftMonth, monthLabel} from '@/lib/report';
+import {enqueue, pending, drain} from '@/lib/offline';
+const syncEnabled = process.env.NEXT_PUBLIC_OFFLINE_SYNC === 'true';
 
 type Kind = 'opening' | 'work' | 'advance';
 type AppUser = { id: string; email: string; display_name: string | null; role: 'worker' | 'viewer' };
@@ -24,7 +27,7 @@ type Entry = {
   created_at: string;
 };
 const peso = (centavos: number) => new Intl.NumberFormat('en-PH', { style: 'currency', currency: 'PHP' }).format(centavos / 100);
-const localDate = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`; };
+const localDate = philippineDate;
 
 // Use a stable production domain for Supabase email confirmation and recovery.
 // In local development, leave NEXT_PUBLIC_APP_URL unset to use localhost.
@@ -75,12 +78,61 @@ export default function Home() {
   const [entryDate, setEntryDate] = useState(localDate);
   const [filter, setFilter] = useState('all');
   const [search, setSearch] = useState('');
-  const [month, setMonth] = useState('');
+  const [month, setMonth] = useState(''); // independent transaction history filter
+  const [today, setToday] = useState(localDate);
+  const [overviewChoice, setOverviewChoice] = useState(''); // empty follows current Philippine month
+  const currentMonth = today.slice(0,7);
+  const overviewMonth = overviewChoice || currentMonth;
+  useEffect(() => {
+    const tick = () => setToday(localDate());
+    tick(); const timer = window.setInterval(tick, 1000);
+    window.addEventListener('focus',tick); document.addEventListener('visibilitychange',tick);
+    return () => {window.clearInterval(timer);window.removeEventListener('focus',tick);document.removeEventListener('visibilitychange',tick);};
+  },[]);
+
   const [page, setPage] = useState(1);
   const [dark, setDark] = useState(false);
   const [loadingEntries, setLoadingEntries] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
+  const previousToday = useRef(today);
+  useEffect(() => { const prior = previousToday.current; if (editingId === null && prior !== today) setEntryDate(old => old === prior ? today : old); previousToday.current = today; }, [today, editingId]);
 
+  const [online,setOnline] = useState(true);
+  const [queued,setQueued] = useState(0);
+  const [syncing,setSyncing] = useState(false);
+  const syncLock = useRef(false);
+  const activeUser = useRef<string|null>(null);
+  activeUser.current = user?.id ?? null;
+  function updateQueue() {
+    try { setQueued(user ? pending(localStorage,user.id).length : 0); }
+    catch { setNotice('Pending storage could not be read. Do not clear browser data.'); }
+  }
+  async function syncPending() {
+    if (!syncEnabled || !supabase || !user || profile?.role !== 'worker' || !navigator.onLine || syncLock.current) return;
+    const client=supabase, uid=user.id;
+    syncLock.current=true; setSyncing(true);
+    try {
+      const {data,error}=await client.auth.getUser();
+      if(error || data.user?.id!==uid || activeUser.current!==uid) throw new Error('Sign in again before syncing.');
+      const count=await drain(localStorage,uid,async item=>{
+        if(activeUser.current!==uid) throw new Error('Account changed; sync paused.');
+        const {error}=await client.rpc('sync_ledger_entry',{p_request_id:item.id,p_row:item.row});
+        if(error) throw new Error(error.message);
+      });
+      if(activeUser.current===uid && count){setNotice(`${count} pending entr${count===1?'y':'ies'} synced.`);await refresh();
+        if('Notification' in window && Notification.permission==='granted' && 'serviceWorker' in navigator){
+          try {const reg=await navigator.serviceWorker.getRegistration();await reg?.showNotification('CIAGARS sync complete',{body:'Pending entries were synchronized.',icon:'/pwa-192.png'});} catch {/* notifications are optional */}
+        }
+      }
+    } catch(error){if(activeUser.current===uid){setNotice(`Sync paused: ${error instanceof Error?error.message:'Try again online.'} Pending entries remain on this device.`);await refresh();}}
+    finally {syncLock.current=false;setSyncing(false);if(activeUser.current===uid)updateQueue();}
+  }
+  useEffect(()=>{
+    const changed=()=>{setOnline(navigator.onLine);updateQueue();};
+    changed(); window.addEventListener('online',changed);window.addEventListener('offline',changed);window.addEventListener('storage',changed);
+    return ()=>{window.removeEventListener('online',changed);window.removeEventListener('offline',changed);window.removeEventListener('storage',changed);};
+  },[user?.id]);
+  useEffect(()=>{if(online&&queued>0&&profile?.role==='worker')void syncPending();},[online,user?.id,profile?.role]);
   useEffect(() => { setDark(localStorage.getItem('ciagars-theme') === 'dark'); }, []);
   useEffect(() => { document.documentElement.dataset.theme = dark ? 'dark' : 'light'; }, [dark]);
   useEffect(() => { setPage(1); }, [filter, search, month, workerFilter]);
@@ -96,7 +148,7 @@ export default function Home() {
         all.push(...(data ?? []) as Entry[]);
         if (!data || data.length < 500) break;
       }
-      setEntries(all);
+      if(activeUser.current === user.id) setEntries(all);
     } catch (error) { setNotice(error instanceof Error ? error.message : 'Could not load ledger. Please refresh.'); }
     finally { setLoadingEntries(false); }
   }
@@ -148,10 +200,6 @@ export default function Home() {
     const found = workers.find(w => w.id === id);
     return found?.display_name || found?.email || 'Worker account';
   };
-  const totals = useMemo(() => scopedEntries.reduce((a, e) => {
-    a[e.kind] += e.amount_cents;
-    return a;
-  }, { opening: 0, work: 0, advance: 0 }), [scopedEntries]);
   // The monthly selector has two types of buckets:
   // dated:YYYY-MM for records with a real date, and legacy:Month for imported
   // records where the year was never supplied. Never guess historical dates.
@@ -178,19 +226,11 @@ export default function Home() {
     if (month.startsWith('legacy:')) return !e.entry_date && e.period_label === month.slice(7);
     return false;
   };
-  const monthlyTotals = scopedEntries.reduce((a, e) => {
-    if (inSelectedMonth(e)) {
-      if (e.kind === 'work') a.work += e.amount_cents;
-      if (e.kind === 'advance') a.advance += e.amount_cents;
-    }
-    return a;
-  }, { work: 0, advance: 0 });
+  const monthlyTotals = useMemo(() => monthlyStatement(scopedEntries,overviewMonth),[scopedEntries,overviewMonth]);
+  const monthlyHistory = useMemo(() => Array.from({length:12},(_,i)=>{
+    const key = shiftMonth(overviewMonth,-i); return {key,...monthlyStatement(scopedEntries,key)};
+  }),[scopedEntries,overviewMonth]);
   const selectedMonthLabel = monthChoices.find(option => option.value === month)?.label ?? 'All periods';
-  const balance = totals.opening + totals.work - totals.advance;
-  const balancesByWorker = new Map<string, number>();
-  for (const item of scopedEntries) balancesByWorker.set(item.user_id, (balancesByWorker.get(item.user_id) ?? 0) + (item.kind === 'advance' ? -1 : 1) * item.amount_cents);
-  const totalOwed = [...balancesByWorker.values()].reduce((sum, v) => sum + Math.max(v, 0), 0);
-  const totalAdvanceExcess = [...balancesByWorker.values()].reduce((sum, v) => sum + Math.max(-v, 0), 0);
   const workValue = Math.round(Number(quantity) * Number(rate) * 100);
   const visible = scopedEntries.filter(e =>
     (filter === 'all' || e.kind === filter) &&
@@ -332,6 +372,16 @@ export default function Home() {
       entry_date: entryDate || null, period_label: null,
       source_code: kind === 'advance' ? (source.trim() || null) : null
     };
+    if (editingId === null && syncEnabled) {
+      try {
+        enqueue(localStorage,row,crypto.randomUUID(),new Date().toISOString());
+        updateQueue(); resetForm(); setNotice('Entry saved on this device, pending server confirmation.');
+        if(navigator.onLine) await syncPending();
+      } catch {setNotice('Could not save the pending entry. Your form has been retained.');}
+      finally {setBusy(false);}
+      return;
+    }
+    if (!navigator.onLine) {setNotice('Reconnect before saving this entry or edit.');setBusy(false);return;}
     // Keep the period label untouched during legacy-row corrections.
     const { user_id: _owner, period_label: _period, ...updateValues } = row;
     const query = editingId === null
@@ -344,6 +394,7 @@ export default function Home() {
     setBusy(false);
   }
   async function removeEntry(id: number) {
+    if (!navigator.onLine) {setNotice('Reconnect before deleting an entry.');return;}
     if (!supabase || profile?.role !== 'worker' || !window.confirm('Delete this entry? This changes your totals. A correction snapshot is retained only if the audit trigger is installed.')) return;
     setBusy(true);
     const { data, error } = await supabase.from('ledger_entries').delete().eq('id', id).eq('user_id', user!.id).select('id');
@@ -390,19 +441,29 @@ export default function Home() {
     {authMode === 'reset' && <p className="helpText">For existing magic-link accounts without a password, use a recovery link once. Recovery email is still subject to Supabase sending limits.</p>}
     {notice && <p className="notice" role="status">{notice}</p>}
   </div></main>;
-  if (!profile) return <main className="wrap"><div className="panel"><h1>Loading account role</h1><p>{profileError || 'Checking your account permissions…'}</p>{profileError && <button className="secondary" onClick={() => void supabase?.auth.signOut()}>Sign out</button>}</div></main>;
+  if (!profile) return <main className="wrap"><div className="panel"><h1>Loading account role</h1><p>{profileError || 'Checking your account permissions…'}</p>{profileError && <button className="secondary" onClick={() => {if(queued && !window.confirm("Pending entries remain on this device until you sign in again. Sign out?"))return; void supabase?.auth.signOut();}}>Sign out</button>}</div></main>;
   return <main className="wrap">
-    <header><div><div className="eyebrow">{isViewer ? 'SHOP OWNER • READ ONLY' : 'WORKER • PERSONAL LEDGER'}</div><h1>CIAGARS Earnings Tracker version 3</h1><p>Logged in as {user.email} · {isViewer ? 'Owner / Viewer' : 'Worker'}</p></div><div className="headerActions"><button className="secondary" onClick={() => { localStorage.setItem('ciagars-theme', dark ? 'light' : 'dark'); setDark(!dark); }} aria-label="Toggle color theme">{dark ? 'Light mode' : 'Dark mode'}</button><button className="secondary" onClick={() => void supabase?.auth.signOut()}>Sign out</button></div></header><nav className="quickNav" aria-label="Dashboard navigation"><a href="#overview">Overview</a>{!isViewer && <a href="#entry-form">Add entry</a>}<a href="#reports">Reports</a><a href="#history">Transactions</a><a href="#settings">Settings</a><button className="secondary" disabled={loadingEntries} onClick={() => void refresh()}>{loadingEntries ? 'Refreshing…' : 'Refresh'}</button></nav>
+    <header><div><div className="eyebrow">{isViewer ? 'SHOP OWNER • READ ONLY' : 'WORKER • PERSONAL LEDGER'}</div><h1>CIAGARS Earnings Tracker version 5.1</h1><p>Logged in as {user.email} · {isViewer ? 'Owner / Viewer' : 'Worker'}</p></div><div className="headerActions"><button className="secondary" onClick={() => { localStorage.setItem('ciagars-theme', dark ? 'light' : 'dark'); setDark(!dark); }} aria-label="Toggle color theme">{dark ? 'Light mode' : 'Dark mode'}</button><button className="secondary" onClick={() => {if(queued && !window.confirm("Pending entries remain on this device until you sign in again. Sign out?"))return; void supabase?.auth.signOut();}}>Sign out</button></div></header><nav className="quickNav" aria-label="Dashboard navigation"><a href="#overview">Overview</a>{!isViewer && <a href="#entry-form">Add entry</a>}<a href="#reports">Reports</a><a href="#history">Transactions</a><a href="#settings">Settings</a><button className="secondary" disabled={loadingEntries} onClick={() => void refresh()}>{loadingEntries ? 'Refreshing…' : 'Refresh'}</button></nav>
+    <section className="syncStatus noPrint" aria-label="Connection and synchronization" role="status"><strong>{online?'Network available':'Offline — displayed totals may be stale'}</strong>{!isViewer && syncEnabled && <><span>{queued} pending · excluded from confirmed totals</span><button className="secondary" disabled={!online||syncing||!queued} onClick={()=>void syncPending()}>{syncing?'Syncing…':'Sync now'}</button><small>Pending entries are stored on this device. Use only on a trusted device; do not clear browser data until synced.</small></>}{!syncEnabled && <span>Offline entry sync is not configured.</span>}{notice&&<span>{notice}</span>}</section>
     {isViewer && <section className="panel ownerFilter"><div><h2>Worker overview</h2><p>View all workers or choose one worker.</p></div><label>Worker<select value={workerFilter} onChange={e => { setWorkerFilter(e.target.value); setMonth(''); }}><option value="all">All workers (combined)</option>{workers.map(w => <option key={w.id} value={w.id}>{w.display_name || w.email}</option>)}</select></label></section>}
     {profileError && <p className="notice">{profileError}</p>}
-    <section className="stats" id="overview" aria-label="Earnings summary">
-      <div className="stat"><span>Work earnings {month ? `(${selectedMonthLabel})` : '(all periods)'}</span><strong>{peso(monthlyTotals.work)}</strong></div>
-      <div className="stat"><span>Cash advances received {month ? `(${selectedMonthLabel})` : '(all periods)'}</span><strong>{peso(monthlyTotals.advance)}</strong></div>
-      <div className="stat"><span>Original opening balance (all periods)</span><strong>{peso(totals.opening)}</strong></div>
-      <div className="stat primary"><span>{isViewer ? 'Total outstanding worker balances' : balance >= 0 ? 'Still owed to you (all periods)' : 'Advance excess (all periods)'}</span><strong>{peso(isViewer ? totalOwed : Math.abs(balance))}</strong>{isViewer && totalAdvanceExcess > 0 && <small>Workers' advance excess: {peso(totalAdvanceExcess)}</small>}</div>
+    <section id="overview" className="panel monthOverview">
+      <div className="monthHeading"><div><div className="eyebrow">MONTHLY ACCOUNTING · PHILIPPINE TIME</div><h2>{monthLabel(overviewMonth)}</h2></div><div className="monthControls noPrint"><label>Accounting month<input type="month" min="1900-01" max="9999-11" value={overviewMonth} onChange={e=>{if(/^\d{4}-(0[1-9]|1[0-2])$/.test(e.target.value) && e.target.value >= '1900-01' && e.target.value <= '9999-11')setOverviewChoice(e.target.value);}}/></label><button className="secondary" onClick={()=>setOverviewChoice('')}>Current month</button></div></div>
+      {loadingEntries && <p role="status">Refreshing confirmed ledger…</p>}
+      <div className="stats" aria-label="Monthly earnings summary">
+        <div className="stat"><span>Balance brought forward</span><strong>{peso(monthlyTotals.carry)}</strong></div>
+        <div className="stat"><span>New opening entries</span><strong>{peso(monthlyTotals.opening)}</strong></div>
+        <div className="stat"><span>Monthly work earnings</span><strong>{peso(monthlyTotals.work)}</strong></div>
+        <div className="stat"><span>Monthly cash advances</span><strong>{peso(monthlyTotals.advance)}</strong></div>
+        <div className="stat"><span>Monthly net earnings</span><strong>{peso(monthlyTotals.net)}</strong></div>
+        <div className="stat primary"><span>{isViewer?'Total owed to workers':monthlyTotals.closing>=0?'Outstanding balance':'Advance excess'}</span><strong>{peso(isViewer?monthlyTotals.owed:Math.abs(monthlyTotals.closing))}</strong>{isViewer && <small>Advance excess: {peso(monthlyTotals.excess)} · Signed closing: {peso(monthlyTotals.closing)}</small>}</div>
+      </div>
+      <p>Previous balances carry forward automatically. New monthly activity starts at zero. No duplicate opening transaction is created. Undated legacy entries are treated as a historical baseline ({peso(monthlyTotals.undated)} net); pending offline entries are excluded.</p>
+      {isViewer && <div className="tablewrap"><table><thead><tr><th>Worker</th><th>Carried forward</th><th>Opening entries</th><th>Earnings</th><th>Advances</th><th>Closing balance</th></tr></thead><tbody>{monthlyTotals.byWorker.map(w=><tr key={w.id}><td>{workerName(w.id)}</td><td>{peso(w.carry)}</td><td>{peso(w.opening)}</td><td>{peso(w.work)}</td><td>{peso(w.advance)}</td><td>{peso(w.closing)}</td></tr>)}</tbody></table></div>}
     </section>
-    <section className="panel activity"><h2>Earnings vs. advances</h2><p>{selectedMonthLabel} · excludes opening balances</p>{([['Work earnings', monthlyTotals.work, 'work'], ['Cash advances', monthlyTotals.advance, 'advance']] as const).map(([label, value, type]) => <div className="barRow" key={type}><div><span>{label}</span><strong>{peso(value)}</strong></div><div className="barTrack"><div className={`barFill ${type}`} style={{width: `${value / Math.max(1, monthlyTotals.work, monthlyTotals.advance) * 100}%`}} /></div></div>)}</section>
-    <Reports key={user.id} entries={scopedEntries} workerName={workerName} isViewer={isViewer} scope={isViewer && workerFilter === 'all' ? 'All workers' : workerName(isViewer ? workerFilter : user.id)} loading={loadingEntries} today={localDate()} />
+    <section className="panel activity"><h2>Earnings vs. advances</h2><p>{monthLabel(overviewMonth)} · excludes opening balances</p>{([['Work earnings', monthlyTotals.work, 'work'], ['Cash advances', monthlyTotals.advance, 'advance']] as const).map(([label, value, type]) => <div className="barRow" key={type}><div><span>{label}</span><strong>{peso(value)}</strong></div><div className="barTrack"><div className={`barFill ${type}`} style={{width: `${value / Math.max(1, monthlyTotals.work, monthlyTotals.advance) * 100}%`}} /></div></div>)}</section>
+    <section className="panel activity"><h2>Monthly balance history</h2><p>Selected month and preceding 11 months. Signed balances; negative amounts represent advance excess.</p><div className="tablewrap"><table><thead><tr><th>Month</th><th>Carried forward</th><th>New opening</th><th>Earnings</th><th>Advances</th><th>Closing balance</th></tr></thead><tbody>{monthlyHistory.map(m=><tr key={m.key}><td><button className="secondary" onClick={()=>setOverviewChoice(m.key)}>{monthLabel(m.key)}</button></td><td>{peso(m.carry)}</td><td>{peso(m.opening)}</td><td>{peso(m.work)}</td><td>{peso(m.advance)}</td><td>{peso(m.closing)}</td></tr>)}</tbody></table></div></section>
+    <Reports key={user.id} entries={scopedEntries} workerName={workerName} isViewer={isViewer} scope={isViewer && workerFilter === 'all' ? 'All workers' : workerName(isViewer ? workerFilter : user.id)} loading={loadingEntries} today={today} />
     {!isViewer ? <div className="columns">
       <section className="panel" id="entry-form"><h2>{editingId === null ? 'Add ledger entry' : `Edit transaction #${editingId}`}</h2>{editingId !== null && <p className="warning">This correction will update your totals. Original values are recorded if the database audit trigger is installed.</p>}<form onSubmit={addEntry}>
         <label>Transaction type<select value={kind} onChange={e => setKind(e.target.value as Kind)}><option value="work">Work earnings (+)</option><option value="advance">Cash advance (−)</option><option value="opening">Opening balance (+)</option></select></label>
@@ -419,7 +480,7 @@ export default function Home() {
     <section className="panel" id="history"><div className="listHeader"><h2>Transaction history</h2><select aria-label="Filter transactions" value={filter} onChange={e => setFilter(e.target.value)}><option value="all">All transactions</option><option value="work">Work only</option><option value="advance">CA only</option><option value="opening">Opening only</option></select></div>
       <div className="historyFilters"><label>Search<input type="search" placeholder="Job, source or category" value={search} onChange={e => setSearch(e.target.value)} /></label><label>Period<select value={month} onChange={e => setMonth(e.target.value)}><option value="">All periods</option>{monthChoices.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label><button type="button" className="secondary" onClick={() => { setSearch(''); setMonth(''); setFilter('all'); }}>Clear filters</button></div>
       <div className="historyMeta"><span>{visible.length} transactions · {selectedMonthLabel}</span><button className="secondary" disabled={!visible.length} onClick={() => exportCsv(true)}>Export filtered CSV</button></div><div className="tablewrap" tabIndex={0} role="region" aria-label="Transaction table"><table><thead><tr><th>Date / Period</th><th>Job / Description</th><th>Type</th><th>Amount</th><th>Balance after</th>{!isViewer && <th>Actions</th>}</tr></thead><tbody>
-        {pageEntries.map(e => <tr key={e.id}><td>{e.entry_date ?? e.period_label ?? 'Not dated'}</td><td>{isViewer && <small className="workerTag">Worker: {workerName(e.user_id)}</small>}<strong>{e.description}</strong>{e.category && <small>{e.category}{e.quantity != null && e.rate_cents != null ? ` · ${e.quantity} × ${peso(e.rate_cents)}` : ''}</small>}{e.source_code && <small>Source: {e.source_code}</small>}</td><td><span className={`typeBadge ${e.kind}`}>{e.kind === 'advance' ? 'Cash advance' : e.kind === 'work' ? 'Earnings' : 'Opening'}</span></td><td className={e.kind === 'advance' ? 'negative' : 'positive'}>{e.kind === 'advance' ? '−' : '+'}{peso(e.amount_cents)}</td><td className={((runningBalance.get(e.id) ?? 0) < 0) ? 'negative' : 'positive'}>{peso(runningBalance.get(e.id) ?? 0)}</td>{!isViewer && <td><div className="rowActions"><button className="secondary" disabled={busy} onClick={() => startEditing(e)}>Edit</button><button className="danger" disabled={busy} onClick={() => void removeEntry(e.id)}>Delete</button></div></td>}</tr>)}
+        {pageEntries.map(e => <tr key={e.id}><td>{e.entry_date ?? e.period_label ?? 'Not dated'}</td><td>{isViewer && <small className="workerTag">Worker: {workerName(e.user_id)}</small>}<strong>{e.description}</strong>{e.category && <small>{e.category}{e.quantity != null && e.rate_cents != null ? ` · ${e.quantity} × ${peso(e.rate_cents)}` : ''}</small>}{e.source_code && <small>Source: {e.source_code}</small>}</td><td><span className={`typeBadge ${e.kind}`}>{e.kind === 'advance' ? 'Cash advance' : e.kind === 'work' ? 'Earnings' : 'Opening'}</span></td><td className={e.kind === 'advance' ? 'negative' : 'positive'}>{e.kind === 'advance' ? '−' : '+'}{peso(e.amount_cents)}</td><td className={((runningBalance.get(e.id) ?? 0) < 0) ? 'negative' : 'positive'}>{peso(runningBalance.get(e.id) ?? 0)}</td>{!isViewer && <td><div className="rowActions"><button className="secondary" disabled={busy || !online} onClick={() => startEditing(e)}>Edit</button><button className="danger" disabled={busy || !online} onClick={() => void removeEntry(e.id)}>Delete</button></div></td>}</tr>)}
         {visible.length === 0 && <tr><td colSpan={isViewer ? 5 : 6}>{loadingEntries ? 'Loading transactions…' : 'No records found for this selection.'}</td></tr>}
       </tbody></table></div><div className="pagination"><span>Page {currentPage} of {pageCount}</span><button className="secondary" disabled={currentPage === 1} onClick={() => setPage(currentPage - 1)}>Previous</button><button className="secondary" disabled={currentPage === pageCount} onClick={() => setPage(currentPage + 1)}>Next</button></div>
     </section>

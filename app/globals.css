@@ -26,49 +26,12 @@ html{scroll-behavior:smooth}body{background:var(--bg);color:var(--ink);font-fami
 /* V3 reporting */
 .reportPanel{margin-bottom:24px;scroll-margin-top:20px}.reportHeading{display:flex;justify-content:space-between;align-items:flex-start;gap:16px}.reportHeading h2{font-size:24px;margin:8px 0}.reportHeading p{margin:0 0 18px}.reportFilters,.reportStats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}.reportStats{grid-template-columns:repeat(4,minmax(0,1fr))}.reportStats>div{background:var(--bg);border:1px solid var(--line);padding:16px;border-radius:12px}.reportStats span{display:block;font-size:12px;color:var(--muted);margin-bottom:8px}.reportStats strong{font-size:clamp(16px,2vw,23px);overflow-wrap:anywhere}.reportFoot{font-size:12px;margin-top:24px}.reportPanel table{min-width:560px}@media(max-width:700px){.reportFilters,.reportStats{grid-template-columns:repeat(2,minmax(0,1fr))}.reportHeading{flex-direction:column}.reportFilters label:first-child{grid-column:1/-1}}@media print{body{background:white!important;color:black!important}.wrap{max-width:none;padding:0}.wrap>*:not(#reports){display:none!important}#reports{display:block!important;background:white!important;color:black!important;border:0;box-shadow:none;padding:0}.noPrint{display:none!important}#reports p,#reports span,#reports th,#reports .eyebrow{color:#333!important}#reports .reportStats>div,#reports th{background:white!important;border-color:#ccc}#reports .tablewrap{overflow:visible}#reports table{min-width:0;font-size:10pt}#reports tr,#reports .barRow{break-inside:avoid}#reports .barTrack{display:none}#reports .reportStats strong{font-size:14pt}}
 
-
-
-/* =========================================
-   V3.1 - Sticky Dashboard Navigation
-   ========================================= */
-
-.quickNav {
-  position: sticky;
-  top: 0;
-  z-index: 1000;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.12);
-}
-
-/* Prevent navigation from covering sections */
-#overview,
-#entry-form,
-#reports,
-#history,
-#settings {
-  scroll-margin-top: 100px;
-}
-
-/* Mobile responsive navigation */
-@media (max-width: 600px) {
-  .quickNav {
-    top: 0;
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    scrollbar-width: thin;
-  }
-
-  .quickNav a,
-  .quickNav button {
-    flex-shrink: 0;
-    white-space: nowrap;
-  }
-}
-
-/* Hide navigation when printing reports */
-@media print {
-  .quickNav {
-    display: none !important;
-  }
-}
+/* V5: mobile navigation and safe-area spacing */
+.quickNav{position:sticky;top:env(safe-area-inset-top,0px);z-index:100;box-shadow:0 6px 20px #0002}
+#overview,#entry-form,#reports,#history,#settings{scroll-margin-top:90px}
+.mobileTools,.syncStatus{display:flex;flex-wrap:wrap;align-items:center;gap:12px;background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:14px;margin:0 auto 20px;color:var(--ink)}
+.mobileTools{max-width:1260px;margin:0 16px 24px;padding-bottom:calc(14px + env(safe-area-inset-bottom,0px))}.mobileTools p{margin:4px 0;font-size:13px}.syncStatus small{flex-basis:100%;color:var(--muted)}.syncStatus span{font-size:13px}.syncStatus button{margin-left:auto}
+@media(min-width:1320px){.mobileTools{margin-inline:auto}}
+@media(max-width:700px){.quickNav{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:thin}.quickNav a,.quickNav button{flex-shrink:0;white-space:nowrap}.quickNav a{min-height:44px;display:flex;align-items:center}.wrap{padding-left:max(12px,env(safe-area-inset-left));padding-right:max(12px,env(safe-area-inset-right))}input,select{font-size:16px}}
+@media print{.quickNav,.mobileTools,.syncStatus{display:none!important}}
+.monthOverview{margin-bottom:20px}.monthHeading,.monthControls{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}.monthControls label{margin:0}.monthOverview .stats{grid-template-columns:repeat(3,minmax(0,1fr));margin-top:16px}.monthOverview .stat{min-height:110px}@media(max-width:850px){.monthOverview .stats{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:380px){.monthOverview .stats{grid-template-columns:1fr}}
