@@ -1,4 +1,4 @@
-const CACHE = 'ciagars-v5-offline-2';
+const CACHE = 'ciagars-v5-offline-3';
 self.addEventListener('install', event => {
   event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(['/offline.html', '/pwa-192.png', '/pwa-512.png'])));
 });
@@ -18,3 +18,5 @@ self.addEventListener('notificationclick', event => {
   event.notification.close();
   event.waitUntil(self.clients.matchAll({type:'window',includeUncontrolled:true}).then(clients => clients.length ? clients[0].focus() : self.clients.openWindow('/')));
 });
+
+self.addEventListener('message', event => { if (event.data === 'ACTIVATE_UPDATE') self.skipWaiting(); });

@@ -4,6 +4,10 @@ import { useEffect, useMemo, useState, useRef } from 'react';
 import type { User } from '@supabase/supabase-js';
 import { supabase } from '@/lib/supabase';
 import Reports from './reports';
+import AuditHistory from './audit';
+import Reconciliation from './reconciliation';
+import {decimalHundredths,workCents,validDate,fingerprint,sameSavedValues} from '@/lib/integrity';
+import {version} from '../package.json';
 import {philippineDate, monthlyStatement, shiftMonth, monthLabel} from '@/lib/report';
 import {enqueue, pending, drain} from '@/lib/offline';
 const syncEnabled = process.env.NEXT_PUBLIC_OFFLINE_SYNC === 'true';
@@ -93,6 +97,10 @@ export default function Home() {
   const [page, setPage] = useState(1);
   const [dark, setDark] = useState(false);
   const [loadingEntries, setLoadingEntries] = useState(false);
+  const [ledgerLoaded,setLedgerLoaded]=useState(false);
+  const [ledgerStale,setLedgerStale]=useState(true);
+  const mutationLock=useRef(false);
+  const refreshSequence=useRef(0);
   const [editingId, setEditingId] = useState<number | null>(null);
   const previousToday = useRef(today);
   useEffect(() => { const prior = previousToday.current; if (editingId === null && prior !== today) setEntryDate(old => old === prior ? today : old); previousToday.current = today; }, [today, editingId]);
@@ -128,16 +136,18 @@ export default function Home() {
     finally {syncLock.current=false;setSyncing(false);if(activeUser.current===uid)updateQueue();}
   }
   useEffect(()=>{
-    const changed=()=>{setOnline(navigator.onLine);updateQueue();};
+    const changed=()=>{setOnline(navigator.onLine);if(!navigator.onLine)setLedgerStale(true);updateQueue();};
     changed(); window.addEventListener('online',changed);window.addEventListener('offline',changed);window.addEventListener('storage',changed);
     return ()=>{window.removeEventListener('online',changed);window.removeEventListener('offline',changed);window.removeEventListener('storage',changed);};
   },[user?.id]);
   useEffect(()=>{if(online&&queued>0&&profile?.role==='worker')void syncPending();},[online,user?.id,profile?.role]);
+  useEffect(()=>{if(online&&user&&profile)void refresh();},[online]);
   useEffect(() => { setDark(localStorage.getItem('ciagars-theme') === 'dark'); }, []);
   useEffect(() => { document.documentElement.dataset.theme = dark ? 'dark' : 'light'; }, [dark]);
   useEffect(() => { setPage(1); }, [filter, search, month, workerFilter]);
   async function refresh() {
     if (!supabase || !user || !profile) return;
+    const request=++refreshSequence.current;
     setLoadingEntries(true);
     try {
       const all: Entry[] = [];
@@ -148,9 +158,9 @@ export default function Home() {
         all.push(...(data ?? []) as Entry[]);
         if (!data || data.length < 500) break;
       }
-      if(activeUser.current === user.id) setEntries(all);
-    } catch (error) { setNotice(error instanceof Error ? error.message : 'Could not load ledger. Please refresh.'); }
-    finally { setLoadingEntries(false); }
+      if(activeUser.current === user.id && request===refreshSequence.current) {setEntries(all);setLedgerLoaded(true);setLedgerStale(false);}
+    } catch (error) { if(activeUser.current===user.id && request===refreshSequence.current){setLedgerStale(true);setNotice(error instanceof Error ? error.message : 'Could not load ledger. Please refresh.');} }
+    finally { if(request===refreshSequence.current)setLoadingEntries(false); }
   }
   useEffect(() => {
     if (!supabase) { setReady(true); return; }
@@ -167,7 +177,7 @@ export default function Home() {
   }, []);
   useEffect(() => {
     let cancelled = false;
-    setProfile(null); setWorkers([]); setEntries([]); setWorkerFilter('all'); setProfileError(''); setOwnerRequestStatus(null);
+    refreshSequence.current++;setLoadingEntries(false);setLedgerLoaded(false);setLedgerStale(true);setProfile(null); setWorkers([]); setEntries([]); setWorkerFilter('all'); setProfileError(''); setOwnerRequestStatus(null);
     if (!supabase || !user) return;
     const client = supabase;
     async function loadProfile() {
@@ -231,7 +241,7 @@ export default function Home() {
     const key = shiftMonth(overviewMonth,-i); return {key,...monthlyStatement(scopedEntries,key)};
   }),[scopedEntries,overviewMonth]);
   const selectedMonthLabel = monthChoices.find(option => option.value === month)?.label ?? 'All periods';
-  const workValue = Math.round(Number(quantity) * Number(rate) * 100);
+  const workValue = workCents(quantity,rate) ?? NaN;
   const visible = scopedEntries.filter(e =>
     (filter === 'all' || e.kind === filter) &&
     (!search || `${e.description} ${e.category ?? ''} ${e.source_code ?? ''} ${e.period_label ?? ''}`.toLowerCase().includes(search.toLowerCase())) &&
@@ -249,7 +259,7 @@ export default function Home() {
   }
   // The imported historical rows have no exact dates; their ledger order stays by ID.
   // Historical periods remain distinct from actual dated months in filters.
-  const isValidAmount = (x: number) => Number.isSafeInteger(x) && x > 0;
+  
 
   async function handleAuth(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -358,20 +368,24 @@ export default function Home() {
   }
   async function addEntry(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!supabase || !user || profile?.role !== 'worker' || busy) return;
-    const cents = kind === 'work' ? workValue : Math.round(Number(amount) * 100);
-    if (!description.trim() || !isValidAmount(cents)) return setNotice('Enter a description and a positive, valid amount.');
-    if (kind === 'work' && (!Number.isFinite(Number(quantity)) || Number(quantity) <= 0 || !Number.isFinite(Number(rate)) || Number(rate) <= 0)) return setNotice('Enter valid quantity and rate.');
-    setBusy(true); setNotice('');
+    if (!supabase || !user || profile?.role !== 'worker' || busy || mutationLock.current) return;
+    const cents = kind === 'work' ? workCents(quantity,rate) : decimalHundredths(amount);
+    if (!description.trim() || cents===null) return setNotice('Enter a description and a positive amount with at most two decimal places, within database limits.');
+    if ((!entryDate && (editingId===null || entries.find(e=>e.id===editingId)?.entry_date)) || (entryDate && (!validDate(entryDate) || entryDate>today))) return setNotice('Use a valid date no later than today (Philippine time). Only existing undated historical records may remain undated.');
     const row = {
       user_id: user.id, kind, description: description.trim(),
       category: kind === 'work' ? category : null,
       quantity: kind === 'work' ? Number(quantity) : null,
-      rate_cents: kind === 'work' ? Math.round(Number(rate) * 100) : null,
+      rate_cents: kind === 'work' ? decimalHundredths(rate) : null,
       amount_cents: cents,
       entry_date: entryDate || null, period_label: null,
       source_code: kind === 'advance' ? (source.trim() || null) : null
     };
+    let queuedRows: ReturnType<typeof pending> = [];
+    if(syncEnabled){try{queuedRows=pending(localStorage,user.id);}catch{setNotice('Pending queue unreadable. Do not clear storage.');return;}}
+    if(entries.some(e=>e.id!==editingId && fingerprint(e)===fingerprint(row)) || queuedRows.some(e=>fingerprint(e.row)===fingerprint(row))){if(!window.confirm('A matching transaction already exists or is pending. Save a separate legitimate entry anyway?'))return;}
+    mutationLock.current=true;setBusy(true);setNotice('');
+    try {
     if (editingId === null && syncEnabled) {
       try {
         enqueue(localStorage,row,crypto.randomUUID(),new Date().toISOString());
@@ -386,20 +400,22 @@ export default function Home() {
     const { user_id: _owner, period_label: _period, ...updateValues } = row;
     const query = editingId === null
       ? supabase.from('ledger_entries').insert(row)
-      : supabase.from('ledger_entries').update(updateValues).eq('id', editingId).eq('user_id', user.id).select('id');
+      : supabase.from('ledger_entries').update(updateValues).eq('id', editingId).eq('user_id', user.id).select('id,kind,description,category,quantity,rate_cents,amount_cents,entry_date,source_code,user_id');
     const { data, error } = await query;
     if (error) setNotice(error.message);
     else if (editingId !== null && (!data || data.length === 0)) setNotice('No row updated. Check your UPDATE policy in Supabase.');
+    else if(editingId!==null && data && !sameSavedValues(data[0] as unknown as typeof row,row)){setNotice('The server returned different values. Edit not confirmed. Check the audit trigger and refresh.');await refresh();}
     else { const action = editingId === null ? 'saved' : 'updated'; resetForm(); setNotice(`Entry ${action}.`); await refresh(); }
-    setBusy(false);
+    } catch {setNotice('Save could not be confirmed. Refresh and check the ledger before retrying.');}
+    finally {mutationLock.current=false;setBusy(false);}
   }
   async function removeEntry(id: number) {
     if (!navigator.onLine) {setNotice('Reconnect before deleting an entry.');return;}
-    if (!supabase || profile?.role !== 'worker' || !window.confirm('Delete this entry? This changes your totals. A correction snapshot is retained only if the audit trigger is installed.')) return;
-    setBusy(true);
-    const { data, error } = await supabase.from('ledger_entries').delete().eq('id', id).eq('user_id', user!.id).select('id');
+    if (!supabase || !user || busy || mutationLock.current || profile?.role !== 'worker' || !window.confirm('Delete this entry? This changes your totals. A correction snapshot is retained only if the audit trigger is installed.')) return;
+    mutationLock.current=true;setBusy(true);
+    try {const { data, error } = await supabase.from('ledger_entries').delete().eq('id', id).eq('user_id', user!.id).select('id');
     setNotice(error ? error.message : data?.length ? 'Entry deleted.' : 'No entry deleted. Check permissions.');
-    await refresh(); setBusy(false);
+    await refresh();}catch{setNotice('Deletion could not be confirmed. Refresh before retrying.');}finally{mutationLock.current=false;setBusy(false);}
   }
   function exportCsv(filtered = false) {
     const rows = [['ID','Worker','Date','Period','Type','Description','Category','Quantity','Rate PHP','Amount PHP','Source','Worker Balance After PHP'], ...(filtered ? visible : scopedEntries).map(e => [
@@ -415,7 +431,7 @@ export default function Home() {
   if (!supabase) return <main className="wrap"><div className="panel"><h1>Set up Supabase first</h1><p>Copy <code>.env.example</code> to <code>.env.local</code> and enter your project URL and publishable key. Restart the development server.</p></div></main>;
   if (!ready) return <main className="wrap"><p>Loading session…</p></main>;
   if (!user) return <main className="wrap narrow"><div className="panel">
-    <div className="eyebrow">PERSONAL LEDGER</div><h1>CIAGARS Earnings Tracker</h1>
+    <div className="eyebrow">PERSONAL LEDGER</div><h1>CIAGARS Sublimation Earnings Tracker</h1><span className="versionTag">V{version}</span>
     <p>Choose your account type to sign in securely with your email and password.</p>
     <div className="authTabs" role="group" aria-label="Choose account type">
       <button type="button" aria-pressed={loginRole === 'worker'} className={loginRole === 'worker' ? 'activeTab' : 'secondary'} onClick={() => { setLoginRole('worker'); changeAuthMode('login'); }}>Worker Login</button>
@@ -443,11 +459,12 @@ export default function Home() {
   </div></main>;
   if (!profile) return <main className="wrap"><div className="panel"><h1>Loading account role</h1><p>{profileError || 'Checking your account permissions…'}</p>{profileError && <button className="secondary" onClick={() => {if(queued && !window.confirm("Pending entries remain on this device until you sign in again. Sign out?"))return; void supabase?.auth.signOut();}}>Sign out</button>}</div></main>;
   return <main className="wrap">
-    <header><div><div className="eyebrow">{isViewer ? 'SHOP OWNER • READ ONLY' : 'WORKER • PERSONAL LEDGER'}</div><h1>CIAGARS Earnings Tracker version 5.1</h1><p>Logged in as {user.email} · {isViewer ? 'Owner / Viewer' : 'Worker'}</p></div><div className="headerActions"><button className="secondary" onClick={() => { localStorage.setItem('ciagars-theme', dark ? 'light' : 'dark'); setDark(!dark); }} aria-label="Toggle color theme">{dark ? 'Light mode' : 'Dark mode'}</button><button className="secondary" onClick={() => {if(queued && !window.confirm("Pending entries remain on this device until you sign in again. Sign out?"))return; void supabase?.auth.signOut();}}>Sign out</button></div></header><nav className="quickNav" aria-label="Dashboard navigation"><a href="#overview">Overview</a>{!isViewer && <a href="#entry-form">Add entry</a>}<a href="#reports">Reports</a><a href="#history">Transactions</a><a href="#settings">Settings</a><button className="secondary" disabled={loadingEntries} onClick={() => void refresh()}>{loadingEntries ? 'Refreshing…' : 'Refresh'}</button></nav>
+    <header><div><div className="eyebrow">{isViewer ? 'SHOP OWNER • READ ONLY' : 'WORKER • PERSONAL LEDGER'}</div><h1>CIAGARS Sublimation Earnings Tracker</h1><span className="versionTag">V{version}</span><p>Logged in as {user.email} · {isViewer ? 'Owner / Viewer' : 'Worker'}</p></div><div className="headerActions"><button className="secondary" onClick={() => { localStorage.setItem('ciagars-theme', dark ? 'light' : 'dark'); setDark(!dark); }} aria-label="Toggle color theme">{dark ? 'Light mode' : 'Dark mode'}</button><button className="secondary" onClick={() => {if(queued && !window.confirm("Pending entries remain on this device until you sign in again. Sign out?"))return; void supabase?.auth.signOut();}}>Sign out</button></div></header><nav className="quickNav" aria-label="Dashboard navigation"><a href="#overview">Overview</a>{!isViewer && <a href="#entry-form">Add entry</a>}<a href="#reports">Reports</a><a href="#history">Transactions</a><a href="#audit">Audit</a><a href="#reconciliation">Checks</a><a href="#settings">Settings</a><button className="secondary" disabled={loadingEntries} onClick={() => void refresh()}>{loadingEntries ? 'Refreshing…' : 'Refresh'}</button></nav>
     <section className="syncStatus noPrint" aria-label="Connection and synchronization" role="status"><strong>{online?'Network available':'Offline — displayed totals may be stale'}</strong>{!isViewer && syncEnabled && <><span>{queued} pending · excluded from confirmed totals</span><button className="secondary" disabled={!online||syncing||!queued} onClick={()=>void syncPending()}>{syncing?'Syncing…':'Sync now'}</button><small>Pending entries are stored on this device. Use only on a trusted device; do not clear browser data until synced.</small></>}{!syncEnabled && <span>Offline entry sync is not configured.</span>}{notice&&<span>{notice}</span>}</section>
     {isViewer && <section className="panel ownerFilter"><div><h2>Worker overview</h2><p>View all workers or choose one worker.</p></div><label>Worker<select value={workerFilter} onChange={e => { setWorkerFilter(e.target.value); setMonth(''); }}><option value="all">All workers (combined)</option>{workers.map(w => <option key={w.id} value={w.id}>{w.display_name || w.email}</option>)}</select></label></section>}
     {profileError && <p className="notice">{profileError}</p>}
     <section id="overview" className="panel monthOverview">
+      {(!ledgerLoaded || ledgerStale || !online) && <p role="status" className="notice">{!ledgerLoaded?'Ledger not loaded. Figures below are not confirmed.':'Showing last loaded ledger. Refresh online before relying on totals.'}</p>}
       <div className="monthHeading"><div><div className="eyebrow">MONTHLY ACCOUNTING · PHILIPPINE TIME</div><h2>{monthLabel(overviewMonth)}</h2></div><div className="monthControls noPrint"><label>Accounting month<input type="month" min="1900-01" max="9999-11" value={overviewMonth} onChange={e=>{if(/^\d{4}-(0[1-9]|1[0-2])$/.test(e.target.value) && e.target.value >= '1900-01' && e.target.value <= '9999-11')setOverviewChoice(e.target.value);}}/></label><button className="secondary" onClick={()=>setOverviewChoice('')}>Current month</button></div></div>
       {loadingEntries && <p role="status">Refreshing confirmed ledger…</p>}
       <div className="stats" aria-label="Monthly earnings summary">
@@ -463,7 +480,7 @@ export default function Home() {
     </section>
     <section className="panel activity"><h2>Earnings vs. advances</h2><p>{monthLabel(overviewMonth)} · excludes opening balances</p>{([['Work earnings', monthlyTotals.work, 'work'], ['Cash advances', monthlyTotals.advance, 'advance']] as const).map(([label, value, type]) => <div className="barRow" key={type}><div><span>{label}</span><strong>{peso(value)}</strong></div><div className="barTrack"><div className={`barFill ${type}`} style={{width: `${value / Math.max(1, monthlyTotals.work, monthlyTotals.advance) * 100}%`}} /></div></div>)}</section>
     <section className="panel activity"><h2>Monthly balance history</h2><p>Selected month and preceding 11 months. Signed balances; negative amounts represent advance excess.</p><div className="tablewrap"><table><thead><tr><th>Month</th><th>Carried forward</th><th>New opening</th><th>Earnings</th><th>Advances</th><th>Closing balance</th></tr></thead><tbody>{monthlyHistory.map(m=><tr key={m.key}><td><button className="secondary" onClick={()=>setOverviewChoice(m.key)}>{monthLabel(m.key)}</button></td><td>{peso(m.carry)}</td><td>{peso(m.opening)}</td><td>{peso(m.work)}</td><td>{peso(m.advance)}</td><td>{peso(m.closing)}</td></tr>)}</tbody></table></div></section>
-    <Reports key={user.id} entries={scopedEntries} workerName={workerName} isViewer={isViewer} scope={isViewer && workerFilter === 'all' ? 'All workers' : workerName(isViewer ? workerFilter : user.id)} loading={loadingEntries} today={today} />
+    <Reports key={user.id} entries={scopedEntries} workerName={workerName} isViewer={isViewer} scope={isViewer && workerFilter === 'all' ? 'All workers' : workerName(isViewer ? workerFilter : user.id)} loading={loadingEntries || !ledgerLoaded || ledgerStale || !online} today={today} />
     {!isViewer ? <div className="columns">
       <section className="panel" id="entry-form"><h2>{editingId === null ? 'Add ledger entry' : `Edit transaction #${editingId}`}</h2>{editingId !== null && <p className="warning">This correction will update your totals. Original values are recorded if the database audit trigger is installed.</p>}<form onSubmit={addEntry}>
         <label>Transaction type<select value={kind} onChange={e => setKind(e.target.value as Kind)}><option value="work">Work earnings (+)</option><option value="advance">Cash advance (−)</option><option value="opening">Opening balance (+)</option></select></label>
@@ -473,7 +490,7 @@ export default function Home() {
           <div className="two"><label>Quantity<input type="number" min="0.01" step="0.01" required value={quantity} onChange={e => setQuantity(e.target.value)} /></label><label>Rate (₱)<input type="number" min="0.01" step="0.01" required value={rate} onChange={e => setRate(e.target.value)} /></label></div>
           <div className="calculated">Calculated earnings <strong>{Number.isFinite(workValue) ? peso(workValue) : '—'}</strong></div>
         </> : <><label>Amount (₱)<input type="number" min="0.01" step="0.01" required value={amount} onChange={e => setAmount(e.target.value)} /></label>{kind === 'advance' && <label>Paid by / Source (optional)<input value={source} onChange={e => setSource(e.target.value)} placeholder="e.g. S or M" /></label>}</>}
-        <label>Date<input type="date" value={entryDate} onChange={e => setEntryDate(e.target.value)} /></label><button disabled={busy} type="submit">{busy ? 'Saving…' : editingId === null ? 'Save entry' : 'Save changes'}</button>{editingId !== null && <button type="button" className="secondary cancel" onClick={resetForm}>Cancel editing</button>}
+        <label>Date<input type="date" max={today} required={editingId===null || Boolean(entries.find(e=>e.id===editingId)?.entry_date)} value={entryDate} onChange={e => setEntryDate(e.target.value)} /></label><button disabled={busy} type="submit">{busy ? 'Saving…' : editingId === null ? 'Save entry' : 'Save changes'}</button>{editingId !== null && <button type="button" className="secondary cancel" onClick={resetForm}>Cancel editing</button>}
       </form></section>
       <section className="panel"><h2>Ledger tools</h2><p>The balance updates after every entry. An advance larger than the available balance will be shown as an advance excess.</p><button className="secondary" onClick={() => exportCsv()} disabled={!entries.length}>Export CSV backup</button><hr/></section>
     </div> : <section className="panel"><h2>Owner access (read-only)</h2><p>Transactions belong to individual workers. You can review, filter, and export them.</p><button className="secondary" onClick={() => exportCsv()} disabled={!scopedEntries.length}>Export selected workers CSV</button></section>}
@@ -485,6 +502,7 @@ export default function Home() {
       </tbody></table></div><div className="pagination"><span>Page {currentPage} of {pageCount}</span><button className="secondary" disabled={currentPage === 1} onClick={() => setPage(currentPage - 1)}>Previous</button><button className="secondary" disabled={currentPage === pageCount} onClick={() => setPage(currentPage + 1)}>Next</button></div>
     </section>
     {notice && <div className="notice" role="status">{notice}</div>}
+    <Reconciliation rows={scopedEntries} month={overviewMonth} loaded={ledgerLoaded} stale={ledgerStale||!online||loadingEntries} queued={queued}/><AuditHistory key={`${user.id}:${workerFilter}`} userId={user.id} viewer={isViewer} workerFilter={workerFilter} workerName={workerName}/>
     <div id="settings" className="settingsGroup">    {!isViewer && <section className="panel ownerRequestPanel"><h2>Owner access request</h2>
       <p>{ownerRequestStatus === 'pending' ? 'Your request is pending administrator approval. You remain a Worker until approved.' : ownerRequestStatus === 'rejected' ? 'A previous request was not approved. Contact your administrator.' : 'Already registered? You can request Owner access here; approval is required.'}</p>
       {!ownerRequestStatus && <button className="secondary" type="button" disabled={busy} onClick={() => void requestOwnerAccess()}>Request Owner access</button>}
@@ -500,6 +518,7 @@ export default function Home() {
       {authNotice && <p className="notice" role="status">{authNotice}</p>}
     </section>
 </div>
-    <footer>{isViewer ? 'Owner/Viewer access is read-only. Balances reflect worker compensation, not shop profit.' : 'This ledger tracks compensation and advances, not business sales or net profit.'}</footer>
+    <nav className="bottomNav noPrint" aria-label="Mobile dashboard navigation"><a href="#overview">⌂<span>Home</span></a>{!isViewer&&<a href="#entry-form">＋<span>Add</span></a>}<a href="#history">≡<span>History</span></a><a href="#reports">▥<span>Reports</span></a><a href="#settings">⚙<span>Settings</span></a></nav>
+    <footer>V{version} · {isViewer ? 'Owner/Viewer access is read-only. Balances reflect worker compensation, not shop profit.' : 'This ledger tracks compensation and advances, not business sales or net profit.'}</footer>
   </main>;
 }

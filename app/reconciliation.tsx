@@ -1,0 +1,10 @@
+import {reconciliation} from '@/lib/integrity';
+import {monthlyStatement,shiftMonth} from '@/lib/report';
+import type {ReportEntry} from '@/lib/report';
+type Row=ReportEntry & {id:number;description:string;quantity:number|null;rate_cents:number|null;source_code:string|null};
+const peso=(v:number)=>new Intl.NumberFormat('en-PH',{style:'currency',currency:'PHP'}).format(v/100);
+export default function Reconciliation({rows,month,loaded,stale,queued}:{rows:Row[];month:string;loaded:boolean;stale:boolean;queued:number}){
+ if(!loaded)return <section className="panel" id="reconciliation"><h2>Ledger reconciliation</h2><p>Waiting for confirmed ledger data.</p></section>;
+ const result=reconciliation(rows),current=monthlyStatement(rows,month),prior=monthlyStatement(rows,shiftMonth(month,-1));
+ return <section className="panel" id="reconciliation"><h2>Ledger reconciliation</h2><p>{stale?'Last loaded data only — refresh before relying on these figures.':'Checks against the last successfully loaded ledger.'} Pending offline entries excluded ({queued}). This is not a bank reconciliation.</p><div className="reportStats"><div><span>All-time signed balance</span><strong>{peso(result.signed)}</strong></div><div><span>Prior month closing</span><strong>{peso(prior.closing)}</strong></div><div><span>Carryover difference</span><strong>{peso(current.carry-prior.closing)}</strong></div><div><span>Possible duplicate groups</span><strong>{result.duplicates.length}</strong></div></div><p>{result.undated} undated historical entries · {result.issues.length} validation flags</p>{result.issues.length>0&&<details><summary>Review validation flags</summary><ul>{result.issues.slice(0,100).map((s,i)=><li key={i}>{s}</li>)}</ul>{result.issues.length>100&&<p>Showing first 100 flags.</p>}</details>}{result.duplicates.length>0&&<details><summary>Review possible duplicates</summary><p>Matching entries can be legitimate. Nothing is automatically removed.</p><ul>{result.duplicates.slice(0,100).map(g=><li key={g[0].id}>Transaction IDs {g.map(r=>r.id).join(', ')} — {g[0].description} · {peso(g[0].amount_cents)}</li>)}</ul></details>}</section>;
+}

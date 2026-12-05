@@ -2,6 +2,9 @@ export type LedgerDraft = {user_id:string;kind:'opening'|'work'|'advance';descri
 export type Pending = {id:string;row:LedgerDraft;created:string};
 const prefix = (user:string) => `ciagars-v5-pending:${user}:`;
 export function enqueue(storage:Storage,row:LedgerDraft,id:string,created:string):Pending {
+ const key=prefix(row.user_id)+id;
+ const existing=storage.getItem(key);
+ if(existing){const previous=JSON.parse(existing) as Pending;if(JSON.stringify(previous.row)!==JSON.stringify(row))throw new Error('Pending request ID already used for different data.');return previous;}
  const item={id,row,created};storage.setItem(prefix(row.user_id)+id,JSON.stringify(item));return item;
 }
 export function pending(storage:Storage,user:string):Pending[]{
