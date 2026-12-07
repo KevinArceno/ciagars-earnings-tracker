@@ -2,8 +2,10 @@
 
 import { useEffect, useMemo, useState, useRef } from 'react';
 import type { User } from '@supabase/supabase-js';
-import { supabase } from '@/lib/supabase';
+import { supabase, supabaseConfigError } from '@/lib/supabase';
 import Reports from './reports';
+import SmartDashboard from './smart-dashboard';
+import type {VoiceDraft,SmartEntry} from '@/lib/smart';
 import Payroll from './payroll';
 import WorkerGcashProfile from './gcash-profile';
 import AuditHistory from './audit';
@@ -99,8 +101,15 @@ export default function Home() {
   const [page, setPage] = useState(1);
   const [dark, setDark] = useState(false);
   const [loadingEntries, setLoadingEntries] = useState(false);
+  const [privacy,setPrivacy]=useState(false);
+  const [live,setLive]=useState('Auto-refresh every 30 seconds');
+  const [smartFind,setSmartFind]=useState<number|null>(null);
+  const backgroundLock=useRef(false);
+  const liveBusy=useRef(false);
+  useEffect(()=>{setPrivacy(false);setSmartFind(null)},[user?.id]);
   const [ledgerLoaded,setLedgerLoaded]=useState(false);
   const [ledgerStale,setLedgerStale]=useState(true);
+  liveBusy.current=loadingEntries||!ledgerLoaded;
   const mutationLock=useRef(false);
   const refreshSequence=useRef(0);
   const [editingId, setEditingId] = useState<number | null>(null);
@@ -147,10 +156,10 @@ export default function Home() {
   useEffect(() => { setDark(localStorage.getItem('ciagars-theme') === 'dark'); }, []);
   useEffect(() => { document.documentElement.dataset.theme = dark ? 'dark' : 'light'; }, [dark]);
   useEffect(() => { setPage(1); }, [filter, search, month, workerFilter]);
-  async function refresh() {
+  async function refresh(background=false) {
     if (!supabase || !user || !profile) return;
     const request=++refreshSequence.current;
-    setLoadingEntries(true);
+    if(!background)setLoadingEntries(true);
     try {
       const all: Entry[] = [];
       for (let offset = 0; ; offset += 500) {
@@ -167,7 +176,8 @@ export default function Home() {
   useEffect(() => {
     if (!supabase) { setReady(true); return; }
     const client = supabase;
-    void client.auth.getUser().then(({ data }) => { setUser(data.user); setReady(true); });
+    let active = true;
+    void client.auth.getUser().then(({ data, error }) => { if (!active) return; setUser(data.user); if (error && error.name !== 'AuthSessionMissingError') setNotice('Session check failed: ' + error.message); }).catch(() => { if (active) setNotice('Could not connect to Supabase. Check your connection and project configuration.'); }).finally(() => { if (active) setReady(true); });
     const { data: listener } = client.auth.onAuthStateChange((event, session) => {
       setUser(session?.user ?? null);
       if (event === 'PASSWORD_RECOVERY') {
@@ -175,7 +185,7 @@ export default function Home() {
         setAuthNotice('Recovery link verified. Set your new password below.');
       }
     });
-    return () => listener.subscription.unsubscribe();
+    return () => { active = false; listener.subscription.unsubscribe(); };
   }, []);
   useEffect(() => {
     let cancelled = false;
@@ -199,10 +209,21 @@ export default function Home() {
         else setWorkers((directory.data ?? []) as AppUser[]);
       }
     }
-    void loadProfile();
+    void loadProfile().catch(() => { if (!cancelled) setProfileError('Could not load your account role. Check connectivity and sign in again.'); });
     return () => { cancelled = true; };
   }, [user?.id]);
   useEffect(() => { if (user && profile) void refresh(); }, [user?.id, profile?.role]);
+
+  useEffect(()=>{
+    if(!supabase||!user||!profile||!online)return;
+    const client=supabase;let active=true;let debounce:ReturnType<typeof setTimeout>|undefined;
+    const reload=()=>{if(!active||document.visibilityState!=='visible'||backgroundLock.current||mutationLock.current||liveBusy.current||!navigator.onLine)return;backgroundLock.current=true;void refresh(true).finally(()=>{backgroundLock.current=false;});};
+    const signal=()=>{if(debounce)clearTimeout(debounce);debounce=setTimeout(reload,700);};
+    const filter=profile.role==='worker'?{filter:`user_id=eq.${user.id}`} : {};
+    const channel=client.channel(`ciagars-ledger-${user.id}`).on('postgres_changes',{event:'INSERT',schema:'public',table:'ledger_entries',...filter},signal).on('postgres_changes',{event:'UPDATE',schema:'public',table:'ledger_entries',...filter},signal).subscribe(status=>{if(active)setLive(status==='SUBSCRIBED'?'Live channel connected · 30s safety refresh':'Auto-refresh every 30 seconds');});
+    const timer=setInterval(reload,30000);window.addEventListener('focus',reload);document.addEventListener('visibilitychange',reload);
+    return()=>{active=false;clearInterval(timer);if(debounce)clearTimeout(debounce);window.removeEventListener('focus',reload);document.removeEventListener('visibilitychange',reload);void client.removeChannel(channel);};
+  },[user?.id,profile?.role,online]);
 
   const scopedEntries = useMemo(() => isViewer && workerFilter !== 'all'
     ? entries.filter(e => e.user_id === workerFilter) : entries,
@@ -245,6 +266,7 @@ export default function Home() {
   const selectedMonthLabel = monthChoices.find(option => option.value === month)?.label ?? 'All periods';
   const workValue = workCents(quantity,rate) ?? NaN;
   const visible = scopedEntries.filter(e =>
+    (smartFind===null || e.id===smartFind) &&
     (filter === 'all' || e.kind === filter) &&
     (!search || `${e.description} ${e.category ?? ''} ${e.source_code ?? ''} ${e.period_label ?? ''}`.toLowerCase().includes(search.toLowerCase())) &&
     inSelectedMonth(e)
@@ -263,6 +285,14 @@ export default function Home() {
   // Historical periods remain distinct from actual dated months in filters.
   
 
+  function prepareVoice(d:VoiceDraft){
+    if(profile?.role!=='worker'||busy||mutationLock.current||privacy)return false;
+    if((editingId!==null||description.trim())&&!window.confirm('Replace the unsaved entry draft?'))return false;
+    resetForm();setKind(d.kind);setDescription(d.description);
+    if(d.kind==='work'){setQuantity(d.quantity);setRate(d.rate);}else setAmount(d.amount);
+    document.getElementById('entry-form')?.scrollIntoView({block:'start'});return true;
+  }
+  function findSmart(row:SmartEntry){setSmartFind(row.id);setFilter('all');setMonth('');setSearch('');setPage(1);document.getElementById('history')?.scrollIntoView({block:'start'});}
   async function handleAuth(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!supabase || busy) return;
@@ -279,7 +309,7 @@ export default function Home() {
           .from('app_users').select('role').eq('id', signedInId).single();
         if (profileLookupError || !account) {
           await supabase.auth.signOut();
-          setNotice('Your account role could not be verified. Ask the administrator to check app_users.');
+          setNotice('Your account role could not be verified. Ask the administrator to check app_users.' + (profileLookupError?.code ? ' Database error: ' + profileLookupError.code : ''));
           return;
         }
         if (account.role !== loginRole) {
@@ -319,7 +349,7 @@ export default function Home() {
         });
         setNotice(error ? error.message : 'If this email belongs to an account, a recovery link will be sent. Email limits still apply to recovery messages.');
       }
-    } finally { setBusy(false); }
+    } catch { setNotice('Sign-in or account request could not finish. Check your internet connection and Supabase configuration, then retry.'); } finally { setBusy(false); }
   }
 
   async function saveNewPassword(event: React.FormEvent<HTMLFormElement>) {
@@ -432,8 +462,8 @@ export default function Home() {
     const a = document.createElement('a'); a.href = url; a.download = `ciagars-${localDate()}${filtered ? '-filtered' : ''}.csv`; a.click(); URL.revokeObjectURL(url);
   }
 
-  if (!supabase) return <main className="wrap"><div className="panel"><h1>Set up Supabase first</h1><p>Copy <code>.env.example</code> to <code>.env.local</code> and enter your project URL and publishable key. Restart the development server.</p></div></main>;
-  if (!ready) return <main className="wrap"><p>Loading session…</p></main>;
+  if (!supabase) return <main className="wrap"><div className="panel"><h1>Set up Supabase first</h1><p role="alert">{supabaseConfigError}</p><p>Copy <code>.env.example</code> to <code>.env.local</code> and enter your project URL and publishable key. Restart the development server.</p></div></main>;
+  if (!ready) return <main className="wrap"><p>Loading session…</p><p>Still loading? Check your internet connection, then <button className="secondary" onClick={() => window.location.reload()}>Retry</button>.</p></main>;
   if (!user) return <main className="wrap narrow"><div className="panel">
     <div className="eyebrow">PERSONAL LEDGER</div><h1>CIAGARS Sublimation Earnings Tracker</h1><span className="versionTag">V{version}</span>
     <p>Choose your account type to sign in securely with your email and password.</p>
@@ -462,12 +492,13 @@ export default function Home() {
     {notice && <p className="notice" role="status">{notice}</p>}
   </div></main>;
   if (!profile) return <main className="wrap"><div className="panel"><h1>Loading account role</h1><p>{profileError || 'Checking your account permissions…'}</p>{profileError && <button className="secondary" onClick={() => {if(queued && !window.confirm("Pending entries remain on this device until you sign in again. Sign out?"))return; void supabase?.auth.signOut();}}>Sign out</button>}</div></main>;
-  return <main className="wrap">
-    <header><div><div className="eyebrow">{isViewer ? 'SHOP OWNER • PAYROLL & REPORTS' : 'WORKER • PERSONAL LEDGER'}</div><h1>CIAGARS Sublimation Earnings Tracker</h1><span className="versionTag">V{version}</span><p>Logged in as {user.email} · {isViewer ? 'Owner / Viewer' : 'Worker'}</p></div><div className="headerActions"><button className="secondary" onClick={() => { localStorage.setItem('ciagars-theme', dark ? 'light' : 'dark'); setDark(!dark); }} aria-label="Toggle color theme">{dark ? 'Light mode' : 'Dark mode'}</button><button className="secondary" onClick={() => {if(queued && !window.confirm("Pending entries remain on this device until you sign in again. Sign out?"))return; void supabase?.auth.signOut();}}>Sign out</button></div></header><nav className="quickNav" aria-label="Dashboard navigation"><a href="#overview">Overview</a>{!isViewer && <a href="#entry-form">Add entry</a>}<a href="#reports">Reports</a><a href="#payroll">Payroll</a><a href="#history">Transactions</a><a href="#audit">Audit</a><a href="#reconciliation">Checks</a><a href="#settings">Settings</a><button className="secondary" disabled={loadingEntries} onClick={() => void refresh()}>{loadingEntries ? 'Refreshing…' : 'Refresh'}</button></nav>
+  return <main className={`wrap ${privacy?'smartPrivacy':''}`}>
+    <header><div><div className="eyebrow">{isViewer ? 'SHOP OWNER • PAYROLL & REPORTS' : 'WORKER • PERSONAL LEDGER'}</div><h1>{isViewer?"CIAGARS · Owner dashboard":"CIAGARS · My earnings"}</h1><span className="versionTag">V{version}</span><p>Logged in as {user.email} · {isViewer ? 'Owner / Viewer' : 'Worker'}</p></div><div className="headerActions"><button className="secondary" onClick={() => { localStorage.setItem('ciagars-theme', dark ? 'light' : 'dark'); setDark(!dark); }} aria-label="Toggle color theme">{dark ? 'Light mode' : 'Dark mode'}</button><button className="secondary" onClick={() => {if(queued && !window.confirm("Pending entries remain on this device until you sign in again. Sign out?"))return; void supabase?.auth.signOut();}}>Sign out</button></div></header><nav className="quickNav" aria-label="Dashboard navigation"><a href="#smart">Smart home</a><a href="#overview">Overview</a>{!isViewer && <a href="#entry-form">Add entry</a>}<a href="#reports">Reports</a><a href="#payroll">Payroll</a><a href="#history">Transactions</a><a href="#audit">Audit</a><a href="#reconciliation">Checks</a><a href="#settings">Settings</a><button className="secondary" disabled={loadingEntries} onClick={() => void refresh()}>{loadingEntries ? 'Refreshing…' : 'Refresh'}</button></nav>
+    <SmartDashboard key={`smart:${user.id}`} userId={user.id} viewer={isViewer} scope={isViewer&&workerFilter==='all'?'All workers':workerName(isViewer?workerFilter:user.id)} rows={scopedEntries} totals={monthlyTotals} months={monthlyHistory} month={overviewMonth} ready={ledgerLoaded&&!ledgerStale&&!loadingEntries&&online} online={online} name={workerName} privacy={privacy} setPrivacy={setPrivacy} onDraft={prepareVoice} onFind={findSmart} live={live}/>
     <section className="syncStatus noPrint" aria-label="Connection and synchronization" role="status"><strong>{online?'Network available':'Offline — displayed totals may be stale'}</strong>{!isViewer && syncEnabled && <><span>{queued} pending · excluded from confirmed totals</span><button className="secondary" disabled={!online||syncing||!queued} onClick={()=>void syncPending()}>{syncing?'Syncing…':'Sync now'}</button><small>Pending entries are stored on this device. Use only on a trusted device; do not clear browser data until synced.</small></>}{!syncEnabled && <span>Offline entry sync is not configured.</span>}{notice&&<span>{notice}</span>}</section>
-    {isViewer && <section className="panel ownerFilter"><div><h2>Worker overview</h2><p>View all workers or choose one worker.</p></div><label>Worker<select value={workerFilter} onChange={e => { setWorkerFilter(e.target.value); setMonth(''); }}><option value="all">All workers (combined)</option>{workers.map(w => <option key={w.id} value={w.id}>{w.display_name || w.email}</option>)}</select></label></section>}
+    {isViewer && <section className="panel ownerFilter"><div><h2>Worker overview</h2><p>View all workers or choose one worker.</p></div><label>Worker<select value={workerFilter} onChange={e => { setWorkerFilter(e.target.value); setMonth('');setSmartFind(null); }}><option value="all">All workers (combined)</option>{workers.map(w => <option key={w.id} value={w.id}>{w.display_name || w.email}</option>)}</select></label></section>}
     {profileError && <p className="notice">{profileError}</p>}
-    <section id="overview" className="panel monthOverview">
+    <section id="overview" className="panel monthOverview"><div className="dashboardHero"><div><div className="eyebrow">{isViewer?"WORKFORCE OVERVIEW":"MY PAYROLL"}</div><h2>{isViewer?"Your workforce at a glance":"Your earnings at a glance"}</h2><p>{isViewer?"Review balances and record completed payments.":"Track your earnings, advances and received payments."}</p></div><div className="dashboardActions noPrint"><a href="#payroll">{isViewer?"Payroll center":"My payments"}</a><a href={isViewer?"#reports":"#entry-form"}>{isViewer?"Reports":"Add work"}</a><a href={isViewer?"#history":"#gcash-account"}>{isViewer?"Transactions":"My GCash"}</a></div></div>
       {(!ledgerLoaded || ledgerStale || !online) && <p role="status" className="notice">{!ledgerLoaded?'Ledger not loaded. Figures below are not confirmed.':'Showing last loaded ledger. Refresh online before relying on totals.'}</p>}
       <div className="monthHeading"><div><div className="eyebrow">MONTHLY ACCOUNTING · PHILIPPINE TIME</div><h2>{monthLabel(overviewMonth)}</h2></div><div className="monthControls noPrint"><label>Accounting month<input type="month" min="1900-01" max="9999-11" value={overviewMonth} onChange={e=>{if(/^\d{4}-(0[1-9]|1[0-2])$/.test(e.target.value) && e.target.value >= '1900-01' && e.target.value <= '9999-11')setOverviewChoice(e.target.value);}}/></label><button className="secondary" onClick={()=>setOverviewChoice('')}>Current month</button></div></div>
       {loadingEntries && <p role="status">Refreshing confirmed ledger…</p>}
@@ -499,7 +530,7 @@ export default function Home() {
       </form></section>
       <section className="panel"><h2>Ledger tools</h2><p>The balance updates after every entry. An advance larger than the available balance will be shown as an advance excess.</p><button className="secondary" onClick={() => exportCsv()} disabled={!entries.length}>Export CSV backup</button><hr/></section>
     </div> : <section className="panel"><h2>Owner ledger access</h2><p>Transactions belong to individual workers. You can review, filter, and export them. Payroll recording requires a separate administrator grant.</p><button className="secondary" onClick={() => exportCsv()} disabled={!scopedEntries.length}>Export selected workers CSV</button></section>}
-    <section className="panel" id="history"><div className="listHeader"><h2>Transaction history</h2><select aria-label="Filter transactions" value={filter} onChange={e => setFilter(e.target.value)}><option value="all">All transactions</option><option value="work">Work only</option><option value="advance">CA only</option><option value="opening">Opening only</option><option value="payroll">Payroll only</option></select></div>
+    <section className="panel" id="history"><div className="listHeader"><h2>Transaction history</h2>{smartFind!==null&&<button className="secondary" onClick={()=>setSmartFind(null)}>Clear selected transaction #{smartFind}</button>}<select aria-label="Filter transactions" value={filter} onChange={e => setFilter(e.target.value)}><option value="all">All transactions</option><option value="work">Work only</option><option value="advance">CA only</option><option value="opening">Opening only</option><option value="payroll">Payroll only</option></select></div>
       <div className="historyFilters"><label>Search<input type="search" placeholder="Job, source or category" value={search} onChange={e => setSearch(e.target.value)} /></label><label>Period<select value={month} onChange={e => setMonth(e.target.value)}><option value="">All periods</option>{monthChoices.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label><button type="button" className="secondary" onClick={() => { setSearch(''); setMonth(''); setFilter('all'); }}>Clear filters</button></div>
       <div className="historyMeta"><span>{visible.length} transactions · {selectedMonthLabel}</span><button className="secondary" disabled={!visible.length} onClick={() => exportCsv(true)}>Export filtered CSV</button></div><div className="tablewrap" tabIndex={0} role="region" aria-label="Transaction table"><table><thead><tr><th>Date / Period</th><th>Job / Description</th><th>Type</th><th>Amount</th><th>Balance after</th>{!isViewer && <th>Actions</th>}</tr></thead><tbody>
         {pageEntries.map(e => <tr key={e.id}><td>{e.entry_date ?? e.period_label ?? 'Not dated'}</td><td>{isViewer && <small className="workerTag">Worker: {workerName(e.user_id)}</small>}<strong>{e.description}</strong>{e.category && <small>{e.category}{e.quantity != null && e.rate_cents != null ? ` · ${e.quantity} × ${peso(e.rate_cents)}` : ''}</small>}{e.source_code && <small>Source: {e.source_code}</small>}</td><td><span className={`typeBadge ${e.kind}`}>{e.kind === 'payroll' ? 'Payroll payment' : e.kind === 'advance' ? 'Cash advance' : e.kind === 'work' ? 'Earnings' : 'Opening'}</span></td><td className={(e.kind === 'advance' || e.kind === 'payroll') ? 'negative' : 'positive'}>{(e.kind === 'advance' || e.kind === 'payroll') ? '−' : '+'}{peso(e.amount_cents)}</td><td className={((runningBalance.get(e.id) ?? 0) < 0) ? 'negative' : 'positive'}>{peso(runningBalance.get(e.id) ?? 0)}</td>{!isViewer && <td><div className="rowActions"><button className="secondary" disabled={busy || !online || e.kind==='payroll'} onClick={() => startEditing(e)}>Edit</button><button className="danger" disabled={busy || !online || e.kind==='payroll'} onClick={() => void removeEntry(e.id)}>Delete</button></div></td>}</tr>)}
@@ -523,7 +554,7 @@ export default function Home() {
       {authNotice && <p className="notice" role="status">{authNotice}</p>}
     </section>
 </div>
-    <nav className="bottomNav noPrint" aria-label="Mobile dashboard navigation"><a href="#overview">⌂<span>Home</span></a>{!isViewer&&<a href="#entry-form">＋<span>Add</span></a>}<a href="#history">≡<span>History</span></a><a href="#reports">▥<span>Reports</span></a><a href="#settings">⚙<span>Settings</span></a></nav>
+    <nav className="bottomNav noPrint" aria-label="Mobile dashboard navigation"><a href="#smart">⌂<span>Home</span></a>{!isViewer&&<a href="#entry-form">＋<span>Add</span></a>}<a href="#history">≡<span>History</span></a><a href="#payroll">₱<span>Payments</span></a>{isViewer&&<a href="#reports">▥<span>Reports</span></a>}<a href="#settings">⚙<span>{isViewer?"More":"Profile"}</span></a></nav>
     <footer>V{version} · {isViewer ? 'Owner ledger access is read-only except explicitly authorized payroll recording. Balances reflect compensation, not shop profit.' : 'This ledger tracks compensation and advances, not business sales or net profit.'}</footer>
   </main>;
 }
