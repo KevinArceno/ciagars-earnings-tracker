@@ -1,0 +1,6 @@
+const {test}=require('node:test');const assert=require('node:assert/strict');const ts=require('typescript');const fs=require('node:fs');const Module=require('node:module');const compiled=new Module('gcash');compiled._compile(ts.transpileModule(fs.readFileSync('lib/gcash.ts','utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2017}}).outputText,'gcash.js');const {gcashReference,normalizeMobile}=compiled.exports;
+test('GCash references normalize separators and retain leading zeros',()=>{assert.equal(gcashReference(' 001-234 567 '),'GCASH:001234567');assert.equal(gcashReference('001234567'),'GCASH:001234567')});
+test('invalid references rejected',()=>{for(const x of ['','123','ABC123456','123.456','1234567890123456789012345678901'])assert.equal(gcashReference(x),null)});
+test('mobile numbers normalize country codes',()=>{for(const x of ['09170001234','+63 917 000 1234','639170001234'])assert.equal(normalizeMobile(x),'09170001234')});
+test('invalid mobiles rejected',()=>{for(const x of ['0917','08170001234','091700012345','0917abcdefg'])assert.equal(normalizeMobile(x),null)});
+test('payroll and reports have distinct keys',()=>{const s=fs.readFileSync('app/page.tsx','utf8');assert.ok(s.includes('key={`payroll:${user.id}`}'));assert.ok(s.includes('key={`reports:${user.id}`}'))});

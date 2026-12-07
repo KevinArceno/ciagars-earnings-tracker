@@ -7,7 +7,7 @@ const source=ts.transpileModule(fs.readFileSync('lib/report.ts','utf8'),{compile
 const compiled=new Module('report');compiled._compile(source,'report.js');
 const {summarize,selectPeriod,periodBounds}=compiled.exports;
 const rows=[{kind:'opening',amount_cents:1000,entry_date:null},{kind:'work',amount_cents:5000,entry_date:'2026-12-01'},{kind:'advance',amount_cents:2000,entry_date:'2026-12-03'},{kind:'work',amount_cents:1000,entry_date:'2027-01-01'}];
-test('integer-centavo totals and balance',()=>assert.deepEqual(summarize(rows),{opening:1000,work:6000,advance:2000,count:4,net:4000,balance:5000}));
+test('integer-centavo totals and balance',()=>assert.deepEqual(summarize(rows),{opening:1000,work:6000,advance:2000,payroll:0,count:4,net:4000,balance:5000}));
 test('inclusive dates, no invented historical dates',()=>{assert.equal(selectPeriod(rows,'2026-12-01','2026-12-03').length,2);assert.equal(selectPeriod(rows,'','').length,4);assert.equal(selectPeriod(rows,'','2026-12-01').length,1);});
 test('Monday week boundary and leap month',()=>{assert.deepEqual(periodBounds('week','2026-12-03'),['2026-11-30','2026-12-06']);assert.deepEqual(periodBounds('month','2028-02-01'),['2028-02-01','2028-02-29']);assert.deepEqual(periodBounds('year','2026-12-03'),['2026-01-01','2026-12-31']);});
 test('advance excess remains negative',()=>assert.equal(summarize([rows[2]]).net,-2000));
@@ -20,3 +20,6 @@ test('negative balance is carried independently for each worker',()=>{const resu
 test('undated baseline and empty months do not repeat activity',()=>{const data=[entry('a','opening',12345,null),entry('a','advance',345,null)];for(const month of ['2026-11','2026-12','2027-01']){const result=monthlyStatement(data,month);assert.equal(result.carry,12000);assert.equal(result.closing,12000);assert.equal(result.opening,0);assert.equal(result.undated,12000);}});
 test('backdated correction flows through later months',()=>{const data=[...ledger];data[1]={...data[1],amount_cents:1600000};assert.equal(monthlyStatement(data,'2027-03').carry,1100000);});
 test('Philippine midnight and year rollover independent of device timezone',()=>{assert.equal(philippineDate(new Date('2026-12-31T15:59:59Z')),'2026-12-31');assert.equal(philippineDate(new Date('2026-12-31T16:00:00Z')),'2027-01-01');assert.equal(shiftMonth('2026-12',1),'2027-01');});
+
+test('payroll deducted once, separate from advances and next month resets',()=>{const data=[...ledger,entry('a','payroll',400000,'2026-12-02')];const dec=monthlyStatement(data,'2026-12'),jan=monthlyStatement(data,'2027-01');assert.equal(dec.payroll,400000);assert.equal(dec.advance,0);assert.equal(dec.closing,600000);assert.equal(jan.carry,600000);assert.equal(jan.payroll,0);assert.equal(summarize(data).balance,600000);});
+test('payroll does not affect another worker or previous month',()=>{const data=[...ledger,entry('b','opening',500000,'2026-11-01'),entry('a','payroll',1000000,'2026-12-01')];assert.equal(monthlyStatement(data,'2026-11').closing,1500000);const m=monthlyStatement(data,'2026-12');assert.equal(m.byWorker.find(w=>w.id==='a').closing,0);assert.equal(m.byWorker.find(w=>w.id==='b').closing,500000);});

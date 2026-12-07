@@ -30,8 +30,8 @@ export function reconciliation(rows:Row[]) {
  const issues: string[]=[]; let signed=0, undated=0;
  for(const row of rows){
   const id=row.id??'?';
-  if(!Number.isSafeInteger(row.amount_cents)||row.amount_cents<=0||row.amount_cents>MAX_CENTS||!['opening','work','advance'].includes(row.kind)){issues.push(`#${id}: invalid amount or type`);continue;}
-  signed+=(row.kind==='advance'?-1:1)*row.amount_cents;
+  if(!Number.isSafeInteger(row.amount_cents)||row.amount_cents<=0||row.amount_cents>MAX_CENTS||!['opening','work','advance','payroll'].includes(row.kind)){issues.push(`#${id}: invalid amount or type`);continue;}
+  signed+=((row.kind==='advance'||row.kind==='payroll')?-1:1)*row.amount_cents;
   if(!row.entry_date)undated++;else if(!validDate(row.entry_date))issues.push(`#${id}: invalid date`);
   if(row.kind==='work' && row.quantity!=null && row.rate_cents!=null && workCents(String(row.quantity),String(row.rate_cents/100))!==row.amount_cents)issues.push(`#${id}: stored amount differs from quantity × rate`);
  }

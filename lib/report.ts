@@ -1,8 +1,8 @@
-export type ReportEntry = { user_id: string; kind: 'opening' | 'work' | 'advance'; amount_cents: number; entry_date: string | null; category: string | null };
+export type ReportEntry = { user_id: string; kind: 'opening' | 'work' | 'advance' | 'payroll'; amount_cents: number; entry_date: string | null; category: string | null };
 export function summarize(rows: ReportEntry[]) {
-  const totals = { opening: 0, work: 0, advance: 0, count: rows.length };
+  const totals = { opening: 0, work: 0, advance: 0, payroll: 0, count: rows.length };
   for (const row of rows) totals[row.kind] += row.amount_cents;
-  return { ...totals, net: totals.work - totals.advance, balance: totals.opening + totals.work - totals.advance };
+  return { ...totals, net: totals.work - totals.advance, balance: totals.opening + totals.work - totals.advance - totals.payroll };
 }
 export function selectPeriod<T extends ReportEntry>(rows: T[], start: string, end: string) {
   return rows.filter(row => (!start && !end) || (row.entry_date !== null && (!start || row.entry_date >= start) && (!end || row.entry_date <= end)));
@@ -35,15 +35,15 @@ export function monthLabel(month: string): string {
 // Carryover is calculated, never inserted as another ledger entry.
 export function monthlyStatement(rows: ReportEntry[], month: string) {
   const start = `${month}-01`, next = `${shiftMonth(month,1)}-01`;
-  const workers = new Map<string,{carry: number; opening: number; work: number; advance: number; undated: number}>();
+  const workers = new Map<string,{carry: number; opening: number; work: number; advance: number; payroll: number; undated: number}>();
   for (const row of rows) {
     if (row.entry_date && row.entry_date >= next) continue;
-    const w = workers.get(row.user_id) ?? {carry:0,opening:0,work:0,advance:0,undated:0};
-    const signed = row.kind === 'advance' ? -row.amount_cents : row.amount_cents;
+    const w = workers.get(row.user_id) ?? {carry:0,opening:0,work:0,advance:0,payroll:0,undated:0};
+    const signed = (row.kind === 'advance' || row.kind === 'payroll') ? -row.amount_cents : row.amount_cents;
     if (!row.entry_date || row.entry_date < start) { w.carry += signed; if (!row.entry_date) w.undated += signed; }
     else w[row.kind] += row.amount_cents;
     workers.set(row.user_id,w);
   }
-  const byWorker = Array.from(workers, ([id,w]) => ({id,...w,net:w.work-w.advance,closing:w.carry+w.opening+w.work-w.advance}));
-  return {...byWorker.reduce((a,w)=>({carry:a.carry+w.carry,opening:a.opening+w.opening,work:a.work+w.work,advance:a.advance+w.advance,net:a.net+w.net,closing:a.closing+w.closing,undated:a.undated+w.undated,owed:a.owed+Math.max(0,w.closing),excess:a.excess+Math.max(0,-w.closing)}),{carry:0,opening:0,work:0,advance:0,net:0,closing:0,undated:0,owed:0,excess:0}),byWorker};
+  const byWorker = Array.from(workers, ([id,w]) => ({id,...w,net:w.work-w.advance,closing:w.carry+w.opening+w.work-w.advance-w.payroll}));
+  return {...byWorker.reduce((a,w)=>({carry:a.carry+w.carry,opening:a.opening+w.opening,work:a.work+w.work,advance:a.advance+w.advance,payroll:a.payroll+w.payroll,net:a.net+w.net,closing:a.closing+w.closing,undated:a.undated+w.undated,owed:a.owed+Math.max(0,w.closing),excess:a.excess+Math.max(0,-w.closing)}),{carry:0,opening:0,work:0,advance:0,payroll:0,net:0,closing:0,undated:0,owed:0,excess:0}),byWorker};
 }

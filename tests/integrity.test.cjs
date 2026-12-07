@@ -7,3 +7,5 @@ test('duplicates are scoped to a worker and never deleted',()=>{const rows=[row,
 test('reconciliation flags inconsistent amounts and preserves undated baseline',()=>{const result=reconciliation([row,{...row,id:2,amount_cents:900,entry_date:null},{...row,id:3,kind:'advance',amount_cents:200}]);assert.equal(result.signed,1700);assert.equal(result.undated,1);assert.equal(result.issues.length,1)});
 
 test("server acknowledgement must preserve exact edited description",()=>{assert.equal(compiled.exports.sameSavedValues(row,{...row,description:"printing"}),false);assert.equal(compiled.exports.sameSavedValues(row,{...row}),true)});
+
+test('reconciliation treats payroll as a separate deduction',()=>{const result=reconciliation([row,{...row,id:2,kind:'payroll',amount_cents:300}]);assert.equal(result.signed,700);assert.equal(result.issues.length,0);});

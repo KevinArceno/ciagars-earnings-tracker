@@ -4,6 +4,8 @@ import { useEffect, useMemo, useState, useRef } from 'react';
 import type { User } from '@supabase/supabase-js';
 import { supabase } from '@/lib/supabase';
 import Reports from './reports';
+import Payroll from './payroll';
+import WorkerGcashProfile from './gcash-profile';
 import AuditHistory from './audit';
 import Reconciliation from './reconciliation';
 import {decimalHundredths,workCents,validDate,fingerprint,sameSavedValues} from '@/lib/integrity';
@@ -19,7 +21,7 @@ type OwnerRequest = { status: 'pending' | 'approved' | 'rejected' };
 type Entry = {
   id: number;
   user_id: string;
-  kind: Kind;
+  kind: Kind | 'payroll';
   description: string;
   category: string | null;
   quantity: number | null;
@@ -253,7 +255,7 @@ export default function Home() {
   const runningBalance = new Map<number, number>();
   const runningByUser = new Map<string, number>();
   for (const item of entries) {
-    const next = (runningByUser.get(item.user_id) ?? 0) + (item.kind === 'advance' ? -1 : 1) * item.amount_cents;
+    const next = (runningByUser.get(item.user_id) ?? 0) + ((item.kind === 'advance' || item.kind === 'payroll') ? -1 : 1) * item.amount_cents;
     runningByUser.set(item.user_id, next);
     runningBalance.set(item.id, next);
   }
@@ -348,6 +350,7 @@ export default function Home() {
     setAuthMode(next); setNotice(''); setPassword(''); setConfirmPassword('');
   }
   function startEditing(entry: Entry) {
+    if (entry.kind === 'payroll') return;
     setEditingId(entry.id);
     setKind(entry.kind);
     setDescription(entry.description);
@@ -411,6 +414,7 @@ export default function Home() {
   }
   async function removeEntry(id: number) {
     if (!navigator.onLine) {setNotice('Reconnect before deleting an entry.');return;}
+    if (entries.find(e=>e.id===id)?.kind==='payroll') return;
     if (!supabase || !user || busy || mutationLock.current || profile?.role !== 'worker' || !window.confirm('Delete this entry? This changes your totals. A correction snapshot is retained only if the audit trigger is installed.')) return;
     mutationLock.current=true;setBusy(true);
     try {const { data, error } = await supabase.from('ledger_entries').delete().eq('id', id).eq('user_id', user!.id).select('id');
@@ -438,7 +442,7 @@ export default function Home() {
       <button type="button" aria-pressed={loginRole === 'viewer'} className={loginRole === 'viewer' ? 'activeTab' : 'secondary'} onClick={() => { setLoginRole('viewer'); changeAuthMode('login'); }}>Owner Login</button>
     </div>
     <p className="roleDescription">{loginRole === 'viewer'
-      ? 'Owner / Viewer — read-only access to workers’ earnings and cash advances.'
+      ? 'Owner / Viewer — review worker ledgers; payroll recording requires an explicit administrator grant.'
       : 'Worker — manage only your own work earnings and cash advances.'}</p>
     {authMode === 'register' && <h2>{loginRole === 'viewer' ? 'Request Owner account' : 'Create Worker account'}</h2>}
     {authMode === 'reset' && <h2>Reset password</h2>}
@@ -459,7 +463,7 @@ export default function Home() {
   </div></main>;
   if (!profile) return <main className="wrap"><div className="panel"><h1>Loading account role</h1><p>{profileError || 'Checking your account permissions…'}</p>{profileError && <button className="secondary" onClick={() => {if(queued && !window.confirm("Pending entries remain on this device until you sign in again. Sign out?"))return; void supabase?.auth.signOut();}}>Sign out</button>}</div></main>;
   return <main className="wrap">
-    <header><div><div className="eyebrow">{isViewer ? 'SHOP OWNER • READ ONLY' : 'WORKER • PERSONAL LEDGER'}</div><h1>CIAGARS Sublimation Earnings Tracker</h1><span className="versionTag">V{version}</span><p>Logged in as {user.email} · {isViewer ? 'Owner / Viewer' : 'Worker'}</p></div><div className="headerActions"><button className="secondary" onClick={() => { localStorage.setItem('ciagars-theme', dark ? 'light' : 'dark'); setDark(!dark); }} aria-label="Toggle color theme">{dark ? 'Light mode' : 'Dark mode'}</button><button className="secondary" onClick={() => {if(queued && !window.confirm("Pending entries remain on this device until you sign in again. Sign out?"))return; void supabase?.auth.signOut();}}>Sign out</button></div></header><nav className="quickNav" aria-label="Dashboard navigation"><a href="#overview">Overview</a>{!isViewer && <a href="#entry-form">Add entry</a>}<a href="#reports">Reports</a><a href="#history">Transactions</a><a href="#audit">Audit</a><a href="#reconciliation">Checks</a><a href="#settings">Settings</a><button className="secondary" disabled={loadingEntries} onClick={() => void refresh()}>{loadingEntries ? 'Refreshing…' : 'Refresh'}</button></nav>
+    <header><div><div className="eyebrow">{isViewer ? 'SHOP OWNER • PAYROLL & REPORTS' : 'WORKER • PERSONAL LEDGER'}</div><h1>CIAGARS Sublimation Earnings Tracker</h1><span className="versionTag">V{version}</span><p>Logged in as {user.email} · {isViewer ? 'Owner / Viewer' : 'Worker'}</p></div><div className="headerActions"><button className="secondary" onClick={() => { localStorage.setItem('ciagars-theme', dark ? 'light' : 'dark'); setDark(!dark); }} aria-label="Toggle color theme">{dark ? 'Light mode' : 'Dark mode'}</button><button className="secondary" onClick={() => {if(queued && !window.confirm("Pending entries remain on this device until you sign in again. Sign out?"))return; void supabase?.auth.signOut();}}>Sign out</button></div></header><nav className="quickNav" aria-label="Dashboard navigation"><a href="#overview">Overview</a>{!isViewer && <a href="#entry-form">Add entry</a>}<a href="#reports">Reports</a><a href="#payroll">Payroll</a><a href="#history">Transactions</a><a href="#audit">Audit</a><a href="#reconciliation">Checks</a><a href="#settings">Settings</a><button className="secondary" disabled={loadingEntries} onClick={() => void refresh()}>{loadingEntries ? 'Refreshing…' : 'Refresh'}</button></nav>
     <section className="syncStatus noPrint" aria-label="Connection and synchronization" role="status"><strong>{online?'Network available':'Offline — displayed totals may be stale'}</strong>{!isViewer && syncEnabled && <><span>{queued} pending · excluded from confirmed totals</span><button className="secondary" disabled={!online||syncing||!queued} onClick={()=>void syncPending()}>{syncing?'Syncing…':'Sync now'}</button><small>Pending entries are stored on this device. Use only on a trusted device; do not clear browser data until synced.</small></>}{!syncEnabled && <span>Offline entry sync is not configured.</span>}{notice&&<span>{notice}</span>}</section>
     {isViewer && <section className="panel ownerFilter"><div><h2>Worker overview</h2><p>View all workers or choose one worker.</p></div><label>Worker<select value={workerFilter} onChange={e => { setWorkerFilter(e.target.value); setMonth(''); }}><option value="all">All workers (combined)</option>{workers.map(w => <option key={w.id} value={w.id}>{w.display_name || w.email}</option>)}</select></label></section>}
     {profileError && <p className="notice">{profileError}</p>}
@@ -472,15 +476,16 @@ export default function Home() {
         <div className="stat"><span>New opening entries</span><strong>{peso(monthlyTotals.opening)}</strong></div>
         <div className="stat"><span>Monthly work earnings</span><strong>{peso(monthlyTotals.work)}</strong></div>
         <div className="stat"><span>Monthly cash advances</span><strong>{peso(monthlyTotals.advance)}</strong></div>
-        <div className="stat"><span>Monthly net earnings</span><strong>{peso(monthlyTotals.net)}</strong></div>
-        <div className="stat primary"><span>{isViewer?'Total owed to workers':monthlyTotals.closing>=0?'Outstanding balance':'Advance excess'}</span><strong>{peso(isViewer?monthlyTotals.owed:Math.abs(monthlyTotals.closing))}</strong>{isViewer && <small>Advance excess: {peso(monthlyTotals.excess)} · Signed closing: {peso(monthlyTotals.closing)}</small>}</div>
+        <div className="stat"><span>Monthly earnings less advances</span><strong>{peso(monthlyTotals.net)}</strong></div>
+        <div className="stat"><span>Payroll paid this month</span><strong>{peso(monthlyTotals.payroll)}</strong></div><div className="stat primary"><span>{isViewer?'Total owed to workers':monthlyTotals.closing>=0?'Outstanding balance':'Advance excess'}</span><strong>{peso(isViewer?monthlyTotals.owed:Math.abs(monthlyTotals.closing))}</strong>{isViewer && <small>Advance excess: {peso(monthlyTotals.excess)} · Signed closing: {peso(monthlyTotals.closing)}</small>}</div>
       </div>
       <p>Previous balances carry forward automatically. New monthly activity starts at zero. No duplicate opening transaction is created. Undated legacy entries are treated as a historical baseline ({peso(monthlyTotals.undated)} net); pending offline entries are excluded.</p>
-      {isViewer && <div className="tablewrap"><table><thead><tr><th>Worker</th><th>Carried forward</th><th>Opening entries</th><th>Earnings</th><th>Advances</th><th>Closing balance</th></tr></thead><tbody>{monthlyTotals.byWorker.map(w=><tr key={w.id}><td>{workerName(w.id)}</td><td>{peso(w.carry)}</td><td>{peso(w.opening)}</td><td>{peso(w.work)}</td><td>{peso(w.advance)}</td><td>{peso(w.closing)}</td></tr>)}</tbody></table></div>}
+      {isViewer && <div className="tablewrap"><table><thead><tr><th>Worker</th><th>Carried forward</th><th>Opening entries</th><th>Earnings</th><th>Advances</th><th>Payroll paid</th><th>Closing balance</th></tr></thead><tbody>{monthlyTotals.byWorker.map(w=><tr key={w.id}><td>{workerName(w.id)}</td><td>{peso(w.carry)}</td><td>{peso(w.opening)}</td><td>{peso(w.work)}</td><td>{peso(w.advance)}</td><td>{peso(w.payroll)}</td><td>{peso(w.closing)}</td></tr>)}</tbody></table></div>}
     </section>
     <section className="panel activity"><h2>Earnings vs. advances</h2><p>{monthLabel(overviewMonth)} · excludes opening balances</p>{([['Work earnings', monthlyTotals.work, 'work'], ['Cash advances', monthlyTotals.advance, 'advance']] as const).map(([label, value, type]) => <div className="barRow" key={type}><div><span>{label}</span><strong>{peso(value)}</strong></div><div className="barTrack"><div className={`barFill ${type}`} style={{width: `${value / Math.max(1, monthlyTotals.work, monthlyTotals.advance) * 100}%`}} /></div></div>)}</section>
-    <section className="panel activity"><h2>Monthly balance history</h2><p>Selected month and preceding 11 months. Signed balances; negative amounts represent advance excess.</p><div className="tablewrap"><table><thead><tr><th>Month</th><th>Carried forward</th><th>New opening</th><th>Earnings</th><th>Advances</th><th>Closing balance</th></tr></thead><tbody>{monthlyHistory.map(m=><tr key={m.key}><td><button className="secondary" onClick={()=>setOverviewChoice(m.key)}>{monthLabel(m.key)}</button></td><td>{peso(m.carry)}</td><td>{peso(m.opening)}</td><td>{peso(m.work)}</td><td>{peso(m.advance)}</td><td>{peso(m.closing)}</td></tr>)}</tbody></table></div></section>
-    <Reports key={user.id} entries={scopedEntries} workerName={workerName} isViewer={isViewer} scope={isViewer && workerFilter === 'all' ? 'All workers' : workerName(isViewer ? workerFilter : user.id)} loading={loadingEntries || !ledgerLoaded || ledgerStale || !online} today={today} />
+    <section className="panel activity"><h2>Monthly balance history</h2><p>Selected month and preceding 11 months. Signed balances; negative amounts represent advance excess.</p><div className="tablewrap"><table><thead><tr><th>Month</th><th>Carried forward</th><th>New opening</th><th>Earnings</th><th>Advances</th><th>Payroll paid</th><th>Closing balance</th></tr></thead><tbody>{monthlyHistory.map(m=><tr key={m.key}><td><button className="secondary" onClick={()=>setOverviewChoice(m.key)}>{monthLabel(m.key)}</button></td><td>{peso(m.carry)}</td><td>{peso(m.opening)}</td><td>{peso(m.work)}</td><td>{peso(m.advance)}</td><td>{peso(m.payroll)}</td><td>{peso(m.closing)}</td></tr>)}</tbody></table></div></section>
+    <Payroll key={`payroll:${user.id}`} userId={user.id} viewer={isViewer} workers={workers} entries={scopedEntries} allEntries={entries} ready={ledgerLoaded&&!ledgerStale&&!loadingEntries&&online} today={today} refresh={refresh} workerName={workerName}/>
+    <Reports key={`reports:${user.id}`} entries={scopedEntries} workerName={workerName} isViewer={isViewer} scope={isViewer && workerFilter === 'all' ? 'All workers' : workerName(isViewer ? workerFilter : user.id)} loading={loadingEntries || !ledgerLoaded || ledgerStale || !online} today={today} />
     {!isViewer ? <div className="columns">
       <section className="panel" id="entry-form"><h2>{editingId === null ? 'Add ledger entry' : `Edit transaction #${editingId}`}</h2>{editingId !== null && <p className="warning">This correction will update your totals. Original values are recorded if the database audit trigger is installed.</p>}<form onSubmit={addEntry}>
         <label>Transaction type<select value={kind} onChange={e => setKind(e.target.value as Kind)}><option value="work">Work earnings (+)</option><option value="advance">Cash advance (−)</option><option value="opening">Opening balance (+)</option></select></label>
@@ -493,17 +498,17 @@ export default function Home() {
         <label>Date<input type="date" max={today} required={editingId===null || Boolean(entries.find(e=>e.id===editingId)?.entry_date)} value={entryDate} onChange={e => setEntryDate(e.target.value)} /></label><button disabled={busy} type="submit">{busy ? 'Saving…' : editingId === null ? 'Save entry' : 'Save changes'}</button>{editingId !== null && <button type="button" className="secondary cancel" onClick={resetForm}>Cancel editing</button>}
       </form></section>
       <section className="panel"><h2>Ledger tools</h2><p>The balance updates after every entry. An advance larger than the available balance will be shown as an advance excess.</p><button className="secondary" onClick={() => exportCsv()} disabled={!entries.length}>Export CSV backup</button><hr/></section>
-    </div> : <section className="panel"><h2>Owner access (read-only)</h2><p>Transactions belong to individual workers. You can review, filter, and export them.</p><button className="secondary" onClick={() => exportCsv()} disabled={!scopedEntries.length}>Export selected workers CSV</button></section>}
-    <section className="panel" id="history"><div className="listHeader"><h2>Transaction history</h2><select aria-label="Filter transactions" value={filter} onChange={e => setFilter(e.target.value)}><option value="all">All transactions</option><option value="work">Work only</option><option value="advance">CA only</option><option value="opening">Opening only</option></select></div>
+    </div> : <section className="panel"><h2>Owner ledger access</h2><p>Transactions belong to individual workers. You can review, filter, and export them. Payroll recording requires a separate administrator grant.</p><button className="secondary" onClick={() => exportCsv()} disabled={!scopedEntries.length}>Export selected workers CSV</button></section>}
+    <section className="panel" id="history"><div className="listHeader"><h2>Transaction history</h2><select aria-label="Filter transactions" value={filter} onChange={e => setFilter(e.target.value)}><option value="all">All transactions</option><option value="work">Work only</option><option value="advance">CA only</option><option value="opening">Opening only</option><option value="payroll">Payroll only</option></select></div>
       <div className="historyFilters"><label>Search<input type="search" placeholder="Job, source or category" value={search} onChange={e => setSearch(e.target.value)} /></label><label>Period<select value={month} onChange={e => setMonth(e.target.value)}><option value="">All periods</option>{monthChoices.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label><button type="button" className="secondary" onClick={() => { setSearch(''); setMonth(''); setFilter('all'); }}>Clear filters</button></div>
       <div className="historyMeta"><span>{visible.length} transactions · {selectedMonthLabel}</span><button className="secondary" disabled={!visible.length} onClick={() => exportCsv(true)}>Export filtered CSV</button></div><div className="tablewrap" tabIndex={0} role="region" aria-label="Transaction table"><table><thead><tr><th>Date / Period</th><th>Job / Description</th><th>Type</th><th>Amount</th><th>Balance after</th>{!isViewer && <th>Actions</th>}</tr></thead><tbody>
-        {pageEntries.map(e => <tr key={e.id}><td>{e.entry_date ?? e.period_label ?? 'Not dated'}</td><td>{isViewer && <small className="workerTag">Worker: {workerName(e.user_id)}</small>}<strong>{e.description}</strong>{e.category && <small>{e.category}{e.quantity != null && e.rate_cents != null ? ` · ${e.quantity} × ${peso(e.rate_cents)}` : ''}</small>}{e.source_code && <small>Source: {e.source_code}</small>}</td><td><span className={`typeBadge ${e.kind}`}>{e.kind === 'advance' ? 'Cash advance' : e.kind === 'work' ? 'Earnings' : 'Opening'}</span></td><td className={e.kind === 'advance' ? 'negative' : 'positive'}>{e.kind === 'advance' ? '−' : '+'}{peso(e.amount_cents)}</td><td className={((runningBalance.get(e.id) ?? 0) < 0) ? 'negative' : 'positive'}>{peso(runningBalance.get(e.id) ?? 0)}</td>{!isViewer && <td><div className="rowActions"><button className="secondary" disabled={busy || !online} onClick={() => startEditing(e)}>Edit</button><button className="danger" disabled={busy || !online} onClick={() => void removeEntry(e.id)}>Delete</button></div></td>}</tr>)}
+        {pageEntries.map(e => <tr key={e.id}><td>{e.entry_date ?? e.period_label ?? 'Not dated'}</td><td>{isViewer && <small className="workerTag">Worker: {workerName(e.user_id)}</small>}<strong>{e.description}</strong>{e.category && <small>{e.category}{e.quantity != null && e.rate_cents != null ? ` · ${e.quantity} × ${peso(e.rate_cents)}` : ''}</small>}{e.source_code && <small>Source: {e.source_code}</small>}</td><td><span className={`typeBadge ${e.kind}`}>{e.kind === 'payroll' ? 'Payroll payment' : e.kind === 'advance' ? 'Cash advance' : e.kind === 'work' ? 'Earnings' : 'Opening'}</span></td><td className={(e.kind === 'advance' || e.kind === 'payroll') ? 'negative' : 'positive'}>{(e.kind === 'advance' || e.kind === 'payroll') ? '−' : '+'}{peso(e.amount_cents)}</td><td className={((runningBalance.get(e.id) ?? 0) < 0) ? 'negative' : 'positive'}>{peso(runningBalance.get(e.id) ?? 0)}</td>{!isViewer && <td><div className="rowActions"><button className="secondary" disabled={busy || !online || e.kind==='payroll'} onClick={() => startEditing(e)}>Edit</button><button className="danger" disabled={busy || !online || e.kind==='payroll'} onClick={() => void removeEntry(e.id)}>Delete</button></div></td>}</tr>)}
         {visible.length === 0 && <tr><td colSpan={isViewer ? 5 : 6}>{loadingEntries ? 'Loading transactions…' : 'No records found for this selection.'}</td></tr>}
       </tbody></table></div><div className="pagination"><span>Page {currentPage} of {pageCount}</span><button className="secondary" disabled={currentPage === 1} onClick={() => setPage(currentPage - 1)}>Previous</button><button className="secondary" disabled={currentPage === pageCount} onClick={() => setPage(currentPage + 1)}>Next</button></div>
     </section>
     {notice && <div className="notice" role="status">{notice}</div>}
     <Reconciliation rows={scopedEntries} month={overviewMonth} loaded={ledgerLoaded} stale={ledgerStale||!online||loadingEntries} queued={queued}/><AuditHistory key={`${user.id}:${workerFilter}`} userId={user.id} viewer={isViewer} workerFilter={workerFilter} workerName={workerName}/>
-    <div id="settings" className="settingsGroup">    {!isViewer && <section className="panel ownerRequestPanel"><h2>Owner access request</h2>
+    <div id="settings" className="settingsGroup">{!isViewer && <WorkerGcashProfile key={`gcash:${user.id}`} userId={user.id}/>}    {!isViewer && <section className="panel ownerRequestPanel"><h2>Owner access request</h2>
       <p>{ownerRequestStatus === 'pending' ? 'Your request is pending administrator approval. You remain a Worker until approved.' : ownerRequestStatus === 'rejected' ? 'A previous request was not approved. Contact your administrator.' : 'Already registered? You can request Owner access here; approval is required.'}</p>
       {!ownerRequestStatus && <button className="secondary" type="button" disabled={busy} onClick={() => void requestOwnerAccess()}>Request Owner access</button>}
     </section>}
@@ -519,6 +524,6 @@ export default function Home() {
     </section>
 </div>
     <nav className="bottomNav noPrint" aria-label="Mobile dashboard navigation"><a href="#overview">⌂<span>Home</span></a>{!isViewer&&<a href="#entry-form">＋<span>Add</span></a>}<a href="#history">≡<span>History</span></a><a href="#reports">▥<span>Reports</span></a><a href="#settings">⚙<span>Settings</span></a></nav>
-    <footer>V{version} · {isViewer ? 'Owner/Viewer access is read-only. Balances reflect worker compensation, not shop profit.' : 'This ledger tracks compensation and advances, not business sales or net profit.'}</footer>
+    <footer>V{version} · {isViewer ? 'Owner ledger access is read-only except explicitly authorized payroll recording. Balances reflect compensation, not shop profit.' : 'This ledger tracks compensation and advances, not business sales or net profit.'}</footer>
   </main>;
 }
